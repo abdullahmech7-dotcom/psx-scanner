@@ -961,8 +961,8 @@ def load_daily(sym):
 
 
 def list_symbols():
-    import pypsx_toolkit as pt
     try:
+        import pypsx_toolkit as pt
         x = pt.get_symbols()
     except Exception as e:
         print(f"[!] Could not fetch symbol list ({e}). Using a built-in list of big stocks.")
@@ -1002,8 +1002,11 @@ TICK_ERR = {}
 def fetch_ticks(sym, demo):
     if demo:
         return load_demo_ticks(sym)
-    import pypsx_toolkit as pt
-    for _ in range(2):
+    try:
+        import pypsx_toolkit as pt
+    except Exception:
+        pt = None
+    for _ in range(2 if pt else 0):
         try:
             return _norm(pt.PSXTicker(sym).intraday())
         except Exception as e:
