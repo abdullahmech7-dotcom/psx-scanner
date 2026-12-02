@@ -130,9 +130,18 @@ def _predict(sym, avail, pick, hold):
     st.pyplot(fig)
     plt.close(fig)
     st.caption(f"Next {fc['bars']} x {fc['label']} candles ({ps.fmt_dur(hold, market)}): chance up {fc['pu']:.0f}%, median move {fc['med']:+.2f}%, "
-               f"likely range (50%) {ps.fp(fc['lo'], r['dec'])} to {ps.fp(fc['hi'], r['dec'])}, wide range (80%) {ps.fp(fc['lo90'], r['dec'])} to {ps.fp(fc['hi90'], r['dec'])}. "
-               f"Built from {fc['history']:,} past candles ({fc['n_analogs']} closest look-alike situations, recent days weighted most).")
-    st.caption("This is a statistical simulation, not real future data: the candles show the most likely path, real candles will be more jagged.")
+               f"likely range (50%) {ps.fp(fc['lo'], r['dec'])} to {ps.fp(fc['hi'], r['dec'])}, wide range (80%) {ps.fp(fc['lo90'], r['dec'])} to {ps.fp(fc['hi90'], r['dec'])}.")
+    ml = fc.get("ml")
+    if ml:
+        verdict = ("no reliable edge: direction probability kept near 50%" if fc["skill"] < 0.2 else
+                   "weak edge: probability moved only a little from 50%" if fc["skill"] < 0.7 else "some edge on this stock's own history")
+        st.caption(f"🧪 Model self-check (walk-forward on this symbol's own past, {ml['n_oos']:,} unseen test candles): direction accuracy "
+                   f"{ml['acc'] * 100:.0f}% vs {ml['base'] * 100:.0f}% for always guessing the common side, AUC {ml['auc']:.2f} (0.50 = coin flip). "
+                   f"Verdict: {verdict}.")
+    else:
+        st.caption("🧪 Not enough history for the model self-check, so direction is kept at 50%. The ranges still reflect this stock's current volatility.")
+    st.caption(f"Range width comes from this stock's current volatility (recent days weighted most) and {fc['history']:,} past candles. "
+               "The candles show ONE typical scenario drawn from that distribution, not a certain future. No model can reliably predict price direction.")
 
 
 def render_idea(o, key="x", chart=True):
@@ -258,7 +267,7 @@ def render_scan(R):
     st.caption(f"{ps.MARKETS[R['market']]}  |  {R['style']} for a {hold_txt} hold  |  scanned {len(R['uni'])}, analysed {R['n']}"
                + (f", skipped: {sk}" if sk else "") + f"  |  data to {R['last_ts']:%d %b %H:%M}  |  {R['secs']:.0f}s")
     if R.get("fallback_n"):
-        st.warning(f"5-minute candles could not be downloaded for {R['fallback_n']} symbols"
+        st.warning(f"5-minute candles could not be downloaded from TradingView / PSX for {R['fallback_n']} symbols"
                    + (f" ({R['feed_err']})" if R.get("feed_err") else "") + ". For those, the plan is built from ALL available daily history "
                    "(patterns, indicators, support/resistance on the daily chart) as a NEXT-SESSION intraday plan: tight stop, nearby targets. "
                    "Confirm the entry after the market opens.")
