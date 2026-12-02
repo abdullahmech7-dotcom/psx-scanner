@@ -213,6 +213,82 @@ def overlay_live(d, sym):
     return d.sort_index()
 
 
+# ---------- TradingView chart socket (public, no login): real PSX candles with long history
+def tv_candles(sym, interval="5", n=3000, timeout=25):
+    """Candles from TradingView's public chart socket. interval: '5', '15', '60', '1D'. Returns OHLCV DataFrame (Karachi time)."""
+    import json, random, string
+    from websockets.sync.client import connect
+    rid = lambda p: p + "".join(random.choices(string.ascii_lowercase, k=12))
+
+    def fr(m, p):
+        s = json.dumps({"m": m, "p": p}, separators=(",", ":"))
+        return f"~m~{len(s)}~m~{s}"
+
+    cs, rows, done = rid("cs_"), {}, False
+    kw = dict(open_timeout=10, max_size=None)
+    hdr = {"Origin": "https://www.tradingview.com", "User-Agent": "Mozilla/5.0"}
+    try:
+        ws_ctx = connect("wss://data.tradingview.com/socket.io/websocket", additional_headers=hdr, **kw)
+    except TypeError:
+        ws_ctx = connect("wss://data.tradingview.com/socket.io/websocket", extra_headers=hdr, **kw)
+    with ws_ctx as ws:
+        ws.send(fr("set_auth_token", ["unauthorized_user_token"]))
+        ws.send(fr("chart_create_session", [cs, ""]))
+        ws.send(fr("resolve_symbol", [cs, "sds_sym_1", '={"symbol":"PSX:%s","adjustment":"splits","session":"regular"}' % sym]))
+        ws.send(fr("create_series", [cs, "sds_1", "s1", "sds_sym_1", interval, int(n), ""]))
+        end = time.time() + timeout
+        while not done and time.time() < end:
+            try:
+                msg = ws.recv(timeout=max(1.0, end - time.time()))
+            except TimeoutError:
+                break
+            msg = msg.decode("utf-8", "ignore") if isinstance(msg, bytes) else msg
+            for part in re.split(r"~m~\d+~m~", msg):
+                if not part:
+                    continue
+                if part.startswith("~h~"):
+                    ws.send(f"~m~{len(part)}~m~{part}")
+                    continue
+                if not part.startswith("{"):
+                    continue
+                try:
+                    js = json.loads(part)
+                except Exception:
+                    continue
+                m = js.get("m")
+                if m == "timescale_update":
+                    for it in js["p"][1].get("sds_1", {}).get("s", []):
+                        rows[it["v"][0]] = it["v"][:6]
+                elif m in ("symbol_error", "critical_error"):
+                    raise ValueError(f"TradingView {m}: {str(js.get('p'))[:80]}")
+                elif m == "series_completed":
+                    done = True
+    if not rows:
+        raise ValueError("TradingView returned no candles")
+    arr = np.array([rows[k] for k in sorted(rows)], dtype=float)
+    if arr.shape[1] < 6:
+        arr = np.c_[arr, np.zeros(len(arr))]
+    idx = pd.to_datetime(arr[:, 0], unit="s", utc=True).tz_convert(TZ).tz_localize(None)
+    df = pd.DataFrame(dict(open=arr[:, 1], high=arr[:, 2], low=arr[:, 3], close=arr[:, 4], volume=arr[:, 5]), index=idx)
+    if interval.upper().endswith("D"):
+        df.index = df.index.normalize()
+    return _ohlcv(df[~df.index.duplicated(keep="last")])
+
+
+def tv_frames(sym, style):
+    """PSX frames straight from TradingView: 5m (about 40 days), derived 15m/30m/1h, plus daily (about 6 years)."""
+    f = {"1D": tv_candles(sym, "1D", 1500)}
+    if style == "Intraday":
+        d5 = tv_candles(sym, "5", 4000)
+        f.update({"5m": d5, "15m": candles_from(d5, "15min"), "30m": candles_from(d5, "30min"), "1h": candles_from(d5, "60min")})
+    else:
+        try:
+            f["1h"] = tv_candles(sym, "60", 1500)
+        except Exception as e:
+            _err(f"TradingView 1h: {str(e)[:70]}")
+    return f
+
+
 def daily_chain(sym):
     """Daily candles for one PSX stock: pypsx-toolkit -> PSX portal -> Yahoo (.KA). Returns DataFrame or None."""
     end = pd.Timestamp.today().normalize()
@@ -229,6 +305,7 @@ def daily_chain(sym):
                  ("pypsx-toolkit history", lambda: t.history(period="2y", interval="1d"))]
     except Exception as e:
         _err(f"pypsx-toolkit not usable: {str(e)[:80]}")
+    srcs = [("TradingView", lambda: tv_candles(sym, "1D", 1500))] + srcs
     srcs += [("PSX portal", lambda: psx_portal("eod", sym)),
              ("Yahoo", lambda: yf_batch([sym + ".KA"], "1d", "5y")[sym + ".KA"])]
     for name, fn in srcs:
@@ -1470,6 +1547,13 @@ def demo_frames(sym, market, style):
 # ---------- PSX frames
 def psx_frames(sym, style, demo=False, min_turnover=0):
     """Returns (frames, reason_if_skipped). Intraday: PSX ticks, else Yahoo .KA 5m history, else DAILY history (previous days)."""
+    if not demo:
+        try:
+            fr = tv_frames(sym, style)
+            if len(fr["1D"]) >= MIN_BARS["1D"] and (style == "Swing" or len(fr.get("5m", [])) >= MIN_BARS["5m"]):
+                return fr, None
+        except Exception as e:
+            TICK_ERR.setdefault("tv", f"{sym}: TradingView {str(e)[:90]}")
     if style == "Swing":
         d = load_demo(sym)[0] if demo else load_daily(sym)
         if d is None or len(d) < MIN_BARS["1D"]:
@@ -1644,78 +1728,191 @@ def future_index(start, step, bars, market, daily=False):
     return pd.DatetimeIndex(out)
 
 
-def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_paths=300, seed=11):
+def _ewma_sigma(r, lam=0.94):
+    """Causal EWMA volatility: sig_t is known BEFORE seeing r[t]. Returns (sig_t array, sigma_now)."""
+    v = float(np.var(r[:30])) + 1e-12 if len(r) > 30 else float(np.var(r)) + 1e-12
+    out = np.empty(len(r))
+    for i, x in enumerate(r):
+        out[i] = v
+        v = lam * v + (1 - lam) * x * x
+    return np.sqrt(out), float(np.sqrt(v))
+
+
+def _ml_features(d, step):
+    c, h, l, o = (d[k].values.astype(float) for k in ("close", "high", "low", "open"))
+    v = d.volume.values.astype(float)
+    n = len(c)
+    lr = np.r_[0.0, np.diff(np.log(c))]
+    sig = pd.Series(lr).rolling(20).std().bfill().values + 1e-9
+    ret = lambda k: np.r_[np.zeros(k), np.log(c[k:] / c[:-k])]
+    rng_ = h - l + 1e-12
+    dl = pd.Series(c).diff()
+    up, dn = dl.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean(), (-dl.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = (100 - 100 / (1 + up / (dn + 1e-12))).fillna(50).values
+    e20, e50 = pd.Series(c).ewm(span=20, adjust=False).mean().values, pd.Series(c).ewm(span=50, adjust=False).mean().values
+    hh, ll = pd.Series(h).rolling(20).max().bfill().values, pd.Series(l).rolling(20).min().bfill().values
+    f = [ret(1) / sig, ret(3) / sig / np.sqrt(3), ret(5) / sig / np.sqrt(5), ret(10) / sig / np.sqrt(10), ret(20) / sig / np.sqrt(20),
+         np.log((pd.Series(lr).rolling(5).std().bfill().values + 1e-9) / sig), (rsi - 50) / 25,
+         (c / e20 - 1) / sig, (e20 / e50 - 1) / sig, (c - o) / rng_, (h - np.maximum(o, c)) / rng_, (np.minimum(o, c) - l) / rng_,
+         (c - ll) / (hh - ll + 1e-12) - 0.5]
+    if v.sum() > 0:
+        f.append(np.log((v + 1) / (pd.Series(v).rolling(20).mean().bfill().values + 1)))
+    if step < 1440:
+        mod = (d.index.hour * 60 + d.index.minute).values / 1440 * 2 * np.pi
+        f += [np.sin(mod), np.cos(mod)]
+    else:
+        f.append((d.index.dayofweek.values - 2) / 2)
+    return np.clip(np.nan_to_num(np.column_stack(f)), -5, 5)
+
+
+def _logit_fit(X, y, l2=5.0, it=8):
+    A = np.c_[np.ones(len(X)), X]
+    b = np.zeros(A.shape[1])
+    reg = l2 * np.eye(A.shape[1]); reg[0, 0] = 0
+    for _ in range(it):
+        p = 1 / (1 + np.exp(-np.clip(A @ b, -30, 30)))
+        g = A.T @ (p - y) + reg @ b
+        Hm = (A * (p * (1 - p))[:, None]).T @ A + reg + 1e-6 * np.eye(A.shape[1])
+        b -= np.linalg.solve(Hm, g)
+    return b
+
+
+def _logit_pred(b, X):
+    return 1 / (1 + np.exp(-np.clip(np.c_[np.ones(len(X)), X] @ b, -30, 30)))
+
+
+def _auc(y, p):
+    if y.min() == y.max():
+        return 0.5
+    rk = pd.Series(p).rank().values
+    n1, n0 = y.sum(), len(y) - y.sum()
+    return float((rk[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def ml_direction(d, H, step, max_rows=6000):
+    """Regularised logistic model of 'will price be higher in H candles', checked WALK-FORWARD on this symbol's own past
+    (4 expanding folds, purged by H candles, so the test never sees its own future). Returns probability + honest skill numbers."""
+    X = _ml_features(d.iloc[-max_rows:], step)
+    c = d.close.values[-max_rows:].astype(float)
+    n = len(c)
+    m = n - H
+    if m < 250:
+        return None
+    y = (c[H:] / c[:-H] - 1 > 0).astype(float)                 # label for rows 0..m-1
+    Xl = X[:m]
+    start = int(m * 0.5)
+    bounds = np.linspace(start, m, 5).astype(int)
+    oy, op, base = [], [], []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        tr = slice(0, max(0, a - H))
+        if a - H < 150:
+            continue
+        mu, sd = Xl[tr].mean(0), Xl[tr].std(0) + 1e-9
+        w = _logit_fit((Xl[tr] - mu) / sd, y[tr])
+        op.append(_logit_pred(w, (Xl[a:b] - mu) / sd)); oy.append(y[a:b]); base.append(np.full(b - a, y[tr].mean()))
+    if not oy:
+        return None
+    oy, op = np.concatenate(oy), np.concatenate(op)
+    auc = _auc(oy, op)
+    acc = float(((op > 0.5) == (oy > 0.5)).mean())
+    maj = float(max(oy.mean(), 1 - oy.mean()))
+    mu, sd = Xl.mean(0), Xl.std(0) + 1e-9
+    w = _logit_fit((Xl - mu) / sd, y)
+    p_raw = float(_logit_pred(w, ((X[-1:] - mu) / sd))[0])
+    return dict(p_raw=p_raw, auc=auc, acc=acc, base=maj, n_oos=int(len(oy)))
+
+
+def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_paths=400):
     """Predict the next candles for the holding horizon.
-    Method: (1) ANALOGS: past windows whose last ~20 returns look most like now, weighted toward recent history;
-            (2) recency-weighted block bootstrap of past returns; (3) small tilt from the technical score.
-    If only daily candles exist and the horizon is intraday, the daily analog distribution is scaled down to finer candles."""
+    1) VOLATILITY: today's EWMA volatility of THIS symbol (recent days count most) sets how far price can move.
+    2) SHAPE: filtered historical simulation: past standardised moves (look-alike situations + block bootstrap), so tails and bursts are realistic.
+    3) DIRECTION: a walk-forward-checked logistic model. Its probability is pulled toward 50% unless it proved skill out-of-sample.
+    If only daily candles exist and the horizon is intraday, daily volatility is scaled down to finer candles (PSX open/close are more volatile)."""
+    from statistics import NormalDist
     close = d.close.values.astype(float)
-    r = np.diff(np.log(close))
-    r = r[np.isfinite(r)]
-    n = len(r)
     native = TFS[tf][2] or SESSION_MIN[market]
     scaled = bool(sim_step) and tf == "1D"
     step = sim_step if scaled else native
     bpd = SESSION_MIN[market] / step
     bars = int(np.clip(round(horizon_min / step), 3, 150))
     H = 1 if scaled else bars
-    if n < 40 or n < H + 25:
+    r = np.diff(np.log(close))
+    r = r[np.isfinite(r)]
+    n = len(r)
+    if n < 60 or n < H + 40:
         return None
-    rng = np.random.default_rng(seed)
-    hl = float(np.clip(n / 6, 10, 120))
-    w = 0.5 ** ((n - 1 - np.arange(n)) / hl)                         # yesterday / last week count more than last year
-    cs = np.r_[0.0, np.cumsum(r)]
-    L = int(min(20, max(8, n // 10)))
-    win = np.lib.stride_tricks.sliding_window_view(r, L)
-    cur = r[-L:]
-    z = win - win.mean(1, keepdims=True)
-    zc = cur - cur.mean()
-    sim = (z @ zc) / (np.sqrt((z ** 2).sum(1) * (zc ** 2).sum()) + 1e-12)
-    idx = np.arange(0, n - L - H + 1)
-    out = cs[idx[:, None] + L + np.arange(1, H + 1)] - cs[idx + L][:, None]
-    a = np.clip(sim[idx], 0, None) ** 2 * w[idx + L - 1]
-    top = np.argsort(-a)[:80]
-    paths = []
-    if a[top].sum() > 0:
-        pick = rng.choice(top, size=min(200, n_paths), p=a[top] / a[top].sum())
-        paths.append(out[pick])
-    n_an = int(len(top))
-    bs = np.empty((150, H))
-    pw = w[:n - 3] / w[:n - 3].sum()
-    for k in range(150):
-        seq = []
-        while len(seq) < H:
-            s0 = rng.choice(n - 3, p=pw)
-            seq.extend(r[s0:s0 + 4])
-        bs[k] = np.cumsum(seq[:H])
-    paths.append(bs)
-    P = np.vstack(paths)
-    sig = float(np.sqrt(np.average((r - np.average(r, weights=w)) ** 2, weights=w)))
-    tilt = (score / 100.0) * 0.10 * sig
-    if scaled:                                                       # one daily outcome -> many fine candles
-        day = P[:, 0]
-        mu, sd = float(day.mean()), float(day.std() + 1e-9)
-        steps = rng.normal(mu / bpd + tilt / np.sqrt(bpd), sd / np.sqrt(bpd), (n_paths, bars))
-        P = np.cumsum(steps, axis=1)
-    else:
-        P = P + tilt * np.arange(1, H + 1)
+    sig_t, sig_now = _ewma_sigma(r)
+    sig = 0.7 * sig_now + 0.3 * float(r.std())
+    z = np.clip(r / sig_t, -6, 6)
+    rng = np.random.default_rng(zlib.crc32(f"{n}{close[-1]:.8f}{tf}{bars}".encode()))
+    # ---- direction
+    ml = ml_direction(d, H, step)
+    skill = float(np.clip((ml["auc"] - 0.5) / 0.08, 0, 1)) if ml else 0.0
+    p_ml = 0.5 + (ml["p_raw"] - 0.5) * skill if ml else 0.5
+    p_fin = float(np.clip(p_ml + 0.03 * score / 100.0, 0.35, 0.65))
+    ppf = NormalDist().inv_cdf(p_fin)
+    # ---- timestamps first (PSX open/close volatility profile)
+    last_ts = d.index[-1]
+    now = pd.Timestamp.now(tz=TZ).tz_localize(None).floor(f"{max(1, int(step))}min") if step < 1440 else last_ts
+    start = max(last_ts, now) if step < 1440 and not scaled and (now - last_ts) < pd.Timedelta(days=1) else (now if scaled else last_ts)
+    fidx = future_index(start, step, bars, market, daily=(step >= 1440))
     last = close[-1]
+    if scaled:
+        sb = sig / np.sqrt(bpd)
+        prof = np.ones(bars)
+        if market == "PSX":
+            mm = np.asarray((fidx - (fidx.normalize() + pd.Timedelta(hours=9, minutes=15))).total_seconds() / 60, dtype=float)
+            prof = 1 + 0.9 * np.exp(-np.clip(mm, 0, None) / 25) + 0.6 * np.exp(-np.clip(375 - mm, 0, None) / 25)
+            prof = prof / prof.mean()
+        noise = rng.standard_t(4, (n_paths, bars)) / np.sqrt(2) * (sb * np.sqrt(prof))
+        mu_bar = sig * ppf / bpd
+        P = np.cumsum(noise - noise.mean(0) + mu_bar, axis=1)
+        n_an = 0
+    else:
+        w = 0.5 ** ((n - 1 - np.arange(n)) / float(np.clip(n / 6, 10, 120)))
+        L = int(min(20, max(8, n // 10)))
+        win = np.lib.stride_tricks.sliding_window_view(z, L)
+        zc = z[-L:] - z[-L:].mean()
+        zz = win - win.mean(1, keepdims=True)
+        sim = (zz @ zc) / (np.sqrt((zz ** 2).sum(1) * (zc ** 2).sum()) + 1e-12)
+        idx = np.arange(0, n - L - H + 1)
+        cs = np.r_[0.0, np.cumsum(z)]
+        out = cs[idx[:, None] + L + np.arange(1, H + 1)] - cs[idx + L][:, None]
+        a = np.clip(sim[idx], 0, None) ** 2 * w[idx + L - 1]
+        top = np.argsort(-a)[:80]
+        n_an = int(len(top))
+        parts = []
+        if a[top].sum() > 0:
+            parts.append(out[rng.choice(top, size=200, p=a[top] / a[top].sum())])
+        pw_ = w[:n - 3] / w[:n - 3].sum()
+        bs = np.empty((200, H))
+        for k in range(200):
+            seq = []
+            while len(seq) < H:
+                s0 = rng.choice(n - 3, p=pw_)
+                seq.extend(z[s0:s0 + 4])
+            bs[k] = np.cumsum(seq[:H])
+        Z = np.vstack(parts + [bs])
+        Z = Z - Z.mean(0)                                          # remove historical drift; direction comes from step 3 only
+        sdh = float((sig * Z[:, -1]).std())
+        P = sig * Z + (sdh * ppf) * (np.arange(1, H + 1) / H)
     price = last * np.exp(P)
     q = {k: np.quantile(price, v, axis=0) for k, v in (("q10", .10), ("q25", .25), ("q50", .50), ("q75", .75), ("q90", .90))}
-    med = q["q50"]
-    opn = np.r_[last, med[:-1]]
-    atr0 = float(d.atr.iloc[-1]) if "atr" in d.columns else float((d.high - d.low).ewm(span=14, adjust=False).mean().iloc[-1])
-    atr = atr0 / (np.sqrt(bpd) if scaled else 1.0)
-    wick = 0.25 * atr
-    ohlc = pd.DataFrame(dict(open=opn, high=np.maximum(opn, med) + wick, low=np.minimum(opn, med) - wick, close=med))
-    now = pd.Timestamp.now(tz=TZ).tz_localize(None).floor(f"{max(1, int(step))}min") if step < 1440 else d.index[-1]
-    last_ts = d.index[-1]
-    start = max(last_ts, now) if step < 1440 and not scaled and (now - last_ts) < pd.Timedelta(days=1) else (now if scaled else last_ts)
-    ohlc.index = future_index(start, step, bars, market, daily=(step >= 1440))
     fin = price[:, -1]
+    # ---- one realistic (jagged) scenario: close to the median outcome, typical roughness
+    dist = np.abs(np.log(fin / q["q50"][-1]))
+    cand = np.argsort(dist)[:30]
+    rough = np.abs(np.diff(np.log(price[cand]), axis=1, prepend=np.log(last))).mean(1)
+    pick = cand[int(np.argmin(np.abs(rough - np.median(rough))))]
+    tp = price[pick]
+    opn = np.r_[last, tp[:-1]]
+    atr0 = float(d.atr.iloc[-1]) if "atr" in d.columns else float((d.high - d.low).ewm(span=14, adjust=False).mean().iloc[-1])
+    wk = 0.35 * atr0 / (np.sqrt(bpd) if scaled else 1.0)
+    ohlc = pd.DataFrame(dict(open=opn, high=np.maximum(opn, tp) + np.abs(rng.normal(0, wk, bars)),
+                             low=np.minimum(opn, tp) - np.abs(rng.normal(0, wk, bars)), close=tp), index=fidx)
     return dict(tf=tf, label=_step_label(step), step=step, bars=bars, scaled=scaled, ohlc=ohlc, last=last, n_analogs=n_an, history=n,
-                pu=float((fin > last).mean() * 100), med=float(100 * (med[-1] / last - 1)), lo=float(q["q25"][-1]), hi=float(q["q75"][-1]),
-                lo90=float(q["q10"][-1]), hi90=float(q["q90"][-1]), **q)
+                pu=float((fin > last).mean() * 100), med=float(100 * (q["q50"][-1] / last - 1)), lo=float(q["q25"][-1]), hi=float(q["q75"][-1]),
+                lo90=float(q["q10"][-1]), hi90=float(q["q90"][-1]), ml=ml, skill=skill, p_fin=p_fin, sigma=sig, **q)
 
 
 def draw_forecast(sym, hist, fc, dec=2, fig_only=True):
@@ -1749,11 +1946,13 @@ def draw_forecast(sym, hist, fc, dec=2, fig_only=True):
         col = up if rw.close >= rw.open else dn
         ax.plot([x, x], [rw.low, rw.high], color=col, lw=1, alpha=.7)
         ax.add_patch(Rectangle((x - .3, min(rw.open, rw.close)), .6, max(abs(rw.close - rw.open), 1e-12), facecolor=col, edgecolor="#e5e7eb", alpha=.55, ls="--", lw=.6))
+    ax.plot(np.r_[m - 1, xs], np.r_[fc["last"], fc["q50"]], color="#e5e7eb", lw=1.4, label="median path")
     ax.axvline(m - .5, color="#64748b", ls=":", lw=1)
-    ax.text(m + len(o) / 2, ax.get_ylim()[1], "PREDICTED (simulation)", color="#c4b5fd", ha="center", va="top", fontsize=9, fontweight="bold")
-    step_x = max(1, len(o) // 4)
+    ax.text(m + len(o) / 2, ax.get_ylim()[1], "PREDICTED: one typical scenario + probability bands", color="#c4b5fd", ha="center", va="top", fontsize=9, fontweight="bold")
+    step_x = max(1, len(o) // 2)
+    xt = [x for x in xt if x < m - 2 or fc['scaled']]
     xt += [int(x) for x in xs[::step_x]]
-    lab += [f"{t:%d %b %H:%M}" if fc["step"] < 1440 else f"{t:%d %b}" for t in o.index[::step_x]]
+    lab = lab[:len([x for x in xt if x < m])] + [f"{t:%d %b %H:%M}" if fc["step"] < 1440 else f"{t:%d %b}" for t in o.index[::step_x]]
     ax.set_xticks(xt)
     ax.set_xticklabels(lab, color="#94a3b8", fontsize=8)
     ax.tick_params(colors="#94a3b8")
@@ -1968,7 +2167,20 @@ def analyse_frames(frames, extra=None):
 def analyse_symbol(market, sym, style, hold_min, name=None, news=True, demo=False):
     sym = sym.strip().upper()
     out = dict(market=market, style=style, hold_min=hold_min, tick_info="", psess=[], notes=[])
-    if market == "PSX":
+    tvf = None
+    if market == "PSX" and not demo:
+        try:
+            tvf = tv_frames(sym, style)
+        except Exception as e:
+            _err(f"TradingView: {str(e)[:90]}")
+    if market == "PSX" and tvf:
+        ref = tvf["5m"].index[-1].date() if "5m" in tvf else None
+        ps_ = prev_sessions(tvf["1D"], ref)
+        results, why = analyse_frames(tvf, [v for p in ps_ for v in (p["high"], p["low"])])
+        shown = sym
+        out.update(psess=ps_, notes=["Candles: TradingView (real PSX data)."],
+                   tick_info="Source: TradingView, " + ", ".join(f"{k} {len(v):,} candles" for k, v in tvf.items() if k in ("5m", "1h", "1D")))
+    elif market == "PSX":
         o = analyse_stock(sym, demo, name, False)
         results, why = o["results"], o["why"]
         out.update(tick_info=o["tick_info"], psess=o["psess"], notes=o["notes"])
@@ -2073,6 +2285,8 @@ def scan_best(market, style, hold_min, top=10, demo=False, custom=None, min_turn
     if market == "PSX" and style == "Intraday":                       # stage 2: daily trend filter for the best candidates
         cand = sorted([o for o in opps if o["side"] > 0], key=lambda o: -o["rank"])[:max(top * 3, 20)]
         for o in cand:
+            if "1D" in framesets[o["sym"]]:
+                continue
             dly = load_demo(o["sym"])[0] if demo else load_daily(o["sym"])
             if dly is not None and len(dly) > 55:
                 fr = dict(framesets[o["sym"]], **{"1D": dly})
@@ -2102,7 +2316,7 @@ def scan_best(market, style, hold_min, top=10, demo=False, custom=None, min_turn
         ctx = demo_news_bundle() if demo else get_news_bundle(market, "", None, asset=False)
     last_ts = max((o["last_ts"] for o in opps), default=None)
     return dict(market=market, style=style, hold_min=hold_min, ranked=ranked, watch=watch, avoid=avoid, uni=uni, n=len(opps),
-                skipped=skipped, ctx=ctx, last_ts=last_ts, fallback_n=fb, feed_err=(TICK_ERR.get('first') or TICK_ERR.get('portal')), secs=time.time() - t0, demo=demo)
+                skipped=skipped, ctx=ctx, last_ts=last_ts, fallback_n=fb, feed_err=(TICK_ERR.get('tv') or TICK_ERR.get('first') or TICK_ERR.get('portal')), secs=time.time() - t0, demo=demo)
 
 
 # ------------------------------------------------------------------ main
