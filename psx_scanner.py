@@ -214,7 +214,7 @@ def overlay_live(d, sym):
 
 
 # ---------- TradingView chart socket (public, no login): real PSX candles with long history
-def tv_candles(sym, interval="5", n=3000, timeout=25):
+def _tv_once(sym, interval="5", n=3000, timeout=25):
     """Candles from TradingView's public chart socket. interval: '5', '15', '60', '1D'. Returns OHLCV DataFrame (Karachi time)."""
     import json, random, string
     from websockets.sync.client import connect
@@ -273,6 +273,21 @@ def tv_candles(sym, interval="5", n=3000, timeout=25):
     if interval.upper().endswith("D"):
         df.index = df.index.normalize()
     return _ohlcv(df[~df.index.duplicated(keep="last")])
+
+
+def tv_candles(sym, interval="5", n=3000, timeout=25):
+    """_tv_once with automatic retries when TradingView answers 429 (too many connections) or drops the socket."""
+    import random
+    err = None
+    for k in range(4):
+        try:
+            return _tv_once(sym, interval, n, timeout)
+        except Exception as e:
+            err = e
+            if "TradingView" in str(e) and "no candles" not in str(e) and "429" not in str(e) and "reject" not in str(e):
+                raise                                              # real symbol error, retrying will not help
+            time.sleep(1.5 * (k + 1) + random.random())
+    raise err
 
 
 def tv_frames(sym, style):
@@ -1037,7 +1052,28 @@ def load_daily(sym):
     return daily_chain(sym)
 
 
+def tv_universe(limit=1000):
+    """All PSX stocks ordered by trading volume (most liquid first), from TradingView's scanner."""
+    import json
+    payload = json.dumps({"columns": ["name", "volume"], "range": [0, limit], "sort": {"sortBy": "volume", "sortOrder": "desc"}}).encode()
+    req = urllib.request.Request("https://scanner.tradingview.com/pakistan/scan", data=payload,
+                                 headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
+    js = json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore"))
+    out = []
+    for row in js.get("data", []):
+        sym = row["s"].split(":")[-1]
+        if re.fullmatch(r"[A-Z]{2,10}", sym) and sym not in out:     # skip futures / bonds / odd lots (hyphens, digits)
+            out.append(sym)
+    return out
+
+
 def list_symbols():
+    try:
+        u = tv_universe()
+        if len(u) >= 50:
+            return u
+    except Exception as e:
+        _err(f"symbol list (TradingView): {str(e)[:70]}")
     try:
         import pypsx_toolkit as pt
         x = pt.get_symbols()
@@ -1915,6 +1951,38 @@ def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_pat
                 lo90=float(q["q10"][-1]), hi90=float(q["q90"][-1]), ml=ml, skill=skill, p_fin=p_fin, sigma=sig, **q)
 
 
+def forecast_proof(d, tf, horizon_min, market, n_tests=60):
+    """Back-test the forecaster on this symbol's own past: at ~60 earlier moments it only sees data up to then, predicts the next horizon,
+    and we compare with what REALLY happened. Reports band hit-rates, direction accuracy and Brier score."""
+    native = TFS[tf][2] or SESSION_MIN[market]
+    H = int(np.clip(round(horizon_min / native), 3, 150)) if tf != "1D" else int(np.clip(round(horizon_min / SESSION_MIN[market]), 1, 150))
+    hm = H * native if tf != "1D" else H * SESSION_MIN[market]
+    n = len(d)
+    lo_t, hi_t = max(300, n // 3), n - H - 1
+    if hi_t - lo_t < 20:
+        return None
+    rows = []
+    for t in np.linspace(lo_t, hi_t, n_tests).astype(int):
+        sub = d.iloc[:t + 1]
+        fc = forecast_candles(sub, tf, hm, market, None, 0.0, n_paths=150)
+        if not fc:
+            continue
+        act, last = float(d.close.iloc[t + H]), float(sub.close.iloc[-1])
+        if fc["bars"] != H and tf != "1D":
+            continue
+        rows.append(dict(in50=fc["lo"] <= act <= fc["hi"], in80=fc["lo90"] <= act <= fc["hi90"], up=act > last, pu=fc["pu"] / 100,
+                         hit_dir=(fc["pu"] > 50) == (act > last)))
+    k = len(rows)
+    if k < 15:
+        return None
+    df = pd.DataFrame(rows)
+    brier = float(((df.pu - df.up.astype(float)) ** 2).mean())
+    base_p = float(df.up.mean())
+    return dict(n=k, horizon=H, label=_step_label(native if tf != "1D" else 1440), cov50=float(df.in50.mean()), cov80=float(df.in80.mean()),
+                dir_acc=float(df.hit_dir.mean()), up_rate=base_p, brier=brier, brier_base=float(((base_p - df.up.astype(float)) ** 2).mean()),
+                se50=float(np.sqrt(.25 / k)), se80=float(np.sqrt(.16 / k)), se_dir=float(np.sqrt(.25 / k)))
+
+
 def draw_forecast(sym, hist, fc, dec=2, fig_only=True):
     """Last candles + predicted candles with 50% and 80% probability bands."""
     import matplotlib.pyplot as plt
@@ -2224,7 +2292,7 @@ def analyse_symbol(market, sym, style, hold_min, name=None, news=True, demo=Fals
 
 # ---------- ranked scan
 def scan_best(market, style, hold_min, top=10, demo=False, custom=None, min_turnover=0, all_psx=False, limit=0,
-              want_news=True, progress=None, workers=6):
+              want_news=True, progress=None, workers=4):
     """Scan a universe, build one trade idea per symbol sized to the holding time, rank them best-first."""
     t0 = time.time()
     uni = list(dict.fromkeys([s.strip().upper() for s in (custom or []) if s.strip()])) or default_universe(market, all_psx)
