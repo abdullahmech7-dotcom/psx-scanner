@@ -140,8 +140,52 @@ def _predict(sym, avail, pick, hold):
                    f"Verdict: {verdict}.")
     else:
         st.caption("🧪 Not enough history for the model self-check, so direction is kept at 50%. The ranges still reflect this stock's current volatility.")
+    csv = fc["ohlc"].copy()
+    for k in ("q10", "q25", "q50", "q75", "q90"):
+        csv[f"{k}_price"] = fc[k]
+    csv.insert(0, "forecast_made_at", f"{pd.Timestamp.now(tz=ps.TZ):%Y-%m-%d %H:%M}")
+    st.download_button("⬇ Download this forecast (CSV) to compare with reality later", csv.to_csv(), f"forecast_{sym}.csv", "text/csv", key=f"dl_{sym}_{pick}")
     st.caption(f"Range width comes from this stock's current volatility (recent days weighted most) and {fc['history']:,} past candles. "
                "The candles show ONE typical scenario drawn from that distribution, not a certain future. No model can reliably predict price direction.")
+    with st.expander("🔬 Proof: test this forecast on the stock's own past (check it yourself)"):
+        st.write("The test goes back in time about 60 times. Each time it pretends it is that moment (it only sees data up to then), makes the same forecast, "
+                 "and then we look at what REALLY happened. If the forecast is honest: the 50% range should contain the real price about 50% of the time, "
+                 "the 80% range about 80%, and the direction call should beat a coin flip only if the model has real skill.")
+        if pick in avail:
+            ptf, pd_, phold = pick, avail[pick]["d"], hold
+        else:
+            ptf, pd_, phold = "1D", avail["1D"]["d"], ps.SESSION_MIN[market]
+            st.caption("Daily-based forecast: the proof tests a 1-day horizon (real intraday history is not available to check smaller candles).")
+        pkey = f"proof_{sym}_{ptf}_{int(phold)}_{len(pd_)}"
+        if st.button("Run proof test", key=f"btn_{pkey}"):
+            with st.spinner("Testing on past data (10 to 40 seconds)..."):
+                st.session_state[pkey] = ps.forecast_proof(pd_, ptf, phold, market)
+        pr = st.session_state.get(pkey)
+        if pkey in st.session_state and not pr:
+            st.info("Not enough history on this timeframe for a fair proof test.")
+        if pr:
+            def tick(v, target, se):
+                return "✅" if abs(v - target) <= 2 * se else "⚠"
+            st.dataframe(pd.DataFrame([
+                {"Check": "50% range really contained the price", "Result": f"{pr['cov50'] * 100:.0f}%", "Honest value": "about 50%", "OK?": tick(pr["cov50"], .5, pr["se50"])},
+                {"Check": "80% range really contained the price", "Result": f"{pr['cov80'] * 100:.0f}%", "Honest value": "about 80%", "OK?": tick(pr["cov80"], .8, pr["se80"])},
+                {"Check": "Up/down direction call was right", "Result": f"{pr['dir_acc'] * 100:.0f}%", "Honest value": "50% = coin flip, 55%+ = useful", "OK?": "✅" if pr["dir_acc"] > .5 + 2 * pr["se_dir"] else "➖ no proven edge"},
+                {"Check": "Brier score (lower is better)", "Result": f"{pr['brier']:.3f}", "Honest value": f"coin flip 0.250, always guessing the common side {pr['brier_base']:.3f}", "OK?": "✅" if pr["brier"] < min(.25, pr["brier_base"]) - .003 else "➖"}]),
+                hide_index=True)
+            st.caption(f"{pr['n']} past tests, each predicting {pr['horizon']} x {pr['label']} candles ahead. With this few tests, results within about "
+                       f"±{2 * pr['se50'] * 100:.0f} points of the honest value are normal luck. "
+                       "Range checks ✅ mean the width of the bands can be trusted. A direction call near 50% means: use the bands for stop loss and target sizing, "
+                       "not as a buy/sell signal.")
+    with st.expander("📋 How to check these predictions yourself"):
+        st.markdown("""
+1. **Run the proof test above.** It is a true out-of-sample test: no future data is used for any past forecast.
+2. **Paper-trade the forecast.** Press *Download this forecast (CSV)* now. After the holding time passes, open the CSV and compare the real price with the
+   `q25_price` to `q75_price` columns (should be inside about 1 time in 2) and `q10_price` to `q90_price` (about 4 times in 5). Do this on 20+ forecasts, not 2 or 3.
+3. **Check on TradingView.** Open the same stock and timeframe. The bands should look wide enough that normal candles stay inside them most of the time.
+4. **Be suspicious of any tool (including this one) that claims 70-90% direction accuracy.** Short-term direction is close to a coin flip; the reliable part is
+   *how far* price can move, which is what the bands are for.
+5. **Use it for risk, not certainty.** Put the stop loss outside the 50% band's noise, and take profit near the median/upper band.
+""")
 
 
 def render_idea(o, key="x", chart=True):
