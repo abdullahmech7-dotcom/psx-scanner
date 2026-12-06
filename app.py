@@ -1,8 +1,9 @@
 """
-Smart Scanner: Pakistan Stock Exchange + Crypto + Forex (works on a phone browser).
-1) pick market  2) pick Intraday or Swing + how long you will hold  3) analyse one symbol, or rank the best opportunities.
-Run locally:  streamlit run app.py
+Smart Scanner: Pakistan Stock Exchange + Crypto + Forex.  Technical analysis picks its own best holding time; fundamental analysis covers
+stocks (valuation, growth, quality, sector policy news) with reasons.   Run locally:  streamlit run app.py
 """
+import html as _h
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -12,47 +13,75 @@ import streamlit as st
 
 import psx_scanner as ps
 
-st.set_page_config(page_title="Smart Scanner: PSX, Crypto, Forex", page_icon="📈", layout="wide")
-st.title("📈 Smart Scanner: PSX, Crypto & Forex")
-st.caption("Educational tool, not financial advice. Always use a stop loss. Past statistics do not guarantee future results.")
+st.set_page_config(page_title="Smart Scanner", page_icon="📈", layout="wide")
+
+CSS = """
+<style>
+.block-container {padding-top: 1.2rem;}
+.hdr {background: linear-gradient(120deg, rgba(99,102,241,.35), rgba(16,185,129,.25)); border: 1px solid rgba(255,255,255,.10);
+      border-radius: 16px; padding: 16px 22px; margin-bottom: 14px;}
+.hdr h1 {margin: 0; font-size: 1.7rem;} .hdr p {margin: 4px 0 0 0; opacity: .75; font-size: .9rem;}
+.card {background: rgba(128,128,128,.10); border: 1px solid rgba(128,128,128,.22); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px;}
+.hero {background: linear-gradient(135deg, rgba(99,102,241,.18), rgba(128,128,128,.08)); border: 1px solid rgba(128,128,128,.30);
+       border-radius: 18px; padding: 18px 20px; margin-bottom: 12px;}
+.hero .sym {font-size: 1.9rem; font-weight: 800; line-height: 1.1;} .hero .px {font-size: 1.1rem; opacity: .85; margin-top: 2px;}
+.hero .score {font-size: 2.4rem; font-weight: 800; text-align: right; line-height: 1;} .hero .sub {font-size: .8rem; opacity: .7; text-align: right;}
+.badge {display: inline-block; padding: 3px 12px; border-radius: 999px; font-weight: 700; font-size: .78rem; margin-right: 6px; border: 1px solid;}
+.buy {background: rgba(22,163,74,.18); color: #22c55e; border-color: #16a34a;} .sell {background: rgba(220,38,38,.18); color: #ef4444; border-color: #dc2626;}
+.wait {background: rgba(202,138,4,.18); color: #eab308; border-color: #ca8a04;} .info {background: rgba(99,102,241,.18); color: #818cf8; border-color: #6366f1;}
+.pos {background: rgba(22,163,74,.18); color: #22c55e; border-color: #16a34a;} .neu {background: rgba(202,138,4,.18); color: #eab308; border-color: #ca8a04;}
+.neg {background: rgba(220,38,38,.18); color: #ef4444; border-color: #dc2626;} .na {background: rgba(128,128,128,.18); color: #9ca3af; border-color: #6b7280;}
+.tile {background: rgba(128,128,128,.10); border: 1px solid rgba(128,128,128,.22); border-radius: 12px; padding: 10px 8px; text-align: center; margin-bottom: 8px;}
+.tile .lab {font-size: .72rem; opacity: .7; text-transform: uppercase; letter-spacing: .04em;} .tile .val {font-size: 1.25rem; font-weight: 800; margin-top: 2px;}
+.tile .sub {font-size: .75rem; opacity: .8;} .tile.g .val {color: #22c55e;} .tile.r .val {color: #ef4444;}
+.chip {display: inline-block; padding: 2px 9px; border-radius: 8px; font-size: .78rem; margin: 2px 4px 2px 0; background: rgba(128,128,128,.14); border: 1px solid rgba(128,128,128,.25);}
+.ok {border-color: #16a34a;} .bad {border-color: #dc2626; opacity: .85;}
+.fh {font-size: .8rem; opacity: .75;} .fs {font-size: 1.6rem; font-weight: 800;}
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
+st.markdown('<div class="hdr"><h1>📈 Smart Scanner: PSX, Crypto &amp; Forex</h1>'
+            '<p>The analysis chooses the best holding time itself (30 minutes to 10 days) and adds fundamentals, news and policy risk. '
+            'Educational tool, not financial advice. Always use a stop loss.</p></div>', unsafe_allow_html=True)
 
 MK = {"Pakistan Stock Exchange (PSX)": "PSX", "Crypto": "Crypto", "Forex": "Forex"}
-SIGCOL = {"BUY": "color:#16a34a;font-weight:700", "SELL (short)": "color:#dc2626;font-weight:700",
-          "EXIT / AVOID": "color:#dc2626;font-weight:700", "SELL/EXIT": "color:#dc2626;font-weight:700", "NO TRADE": "color:#ca8a04"}
+MODES = {"Auto: best holding time (recommended)": "Auto", "Intraday only (same day)": "Intraday", "Swing only (days)": "Swing"}
 GROUPS = {"asset": "This asset", "sector": "Sector / related", "market": "Whole market", "macro": "Economy and central banks", "world": "World events"}
+SIGCOL = {"BUY": "color:#22c55e;font-weight:700", "SELL (short)": "color:#ef4444;font-weight:700", "EXIT / AVOID": "color:#ef4444;font-weight:700", "NO TRADE": "color:#eab308"}
+STANCE_CLS = {"Positive": "pos", "Slightly positive": "pos", "Neutral": "neu", "Weak": "neg", "Avoid": "neg", "No data": "na"}
+
+c1, c2 = st.columns(2)
+market = MK[c1.selectbox("Market", list(MK))]
+mode = MODES[c2.selectbox("Trading style", list(MODES))]
+page = st.sidebar.radio("Page", ["🔍 Analyse one symbol", "🏆 Best opportunities (ranked)", "🏛 Fundamentals and sectors"])
+use_news = st.sidebar.checkbox("Include news and events", value=True)
+amount = st.sidebar.number_input(f"Example amount ({ps.CURRENCY[market]}), only to show profit/loss numbers", min_value=0, value=100000, step=10000)
+demo = st.sidebar.checkbox("Demo data (FAKE prices, test only)", value=False)
+st.sidebar.caption("No holding time to choose: the analysis tests 30 min, 1 h, 2 h, 4 h, 2, 5 and 10 days and shows the best one. "
+                   "The plan does not depend on your capital.")
+SIG = (market, mode, demo)
+cur = ps.CURRENCY[market]
+if demo:
+    st.error("⚠ DEMO MODE IS ON: all prices below are FAKE, randomly generated. Untick \"Demo data\" in the sidebar for real prices.")
+
+
+# ------------------------------------------------------------------ helpers
+def esc(t):
+    return _h.escape(str(t))
 
 
 def md(t):
     return str(t).replace("$", "\\$")
 
 
-# ------------------------------------------------------------------ choices (top of page)
-c1, c2, c3 = st.columns(3)
-market = MK[c1.selectbox("1. Market", list(MK))]
-style = "Intraday" if c2.selectbox("2. Trading style", ["Intraday (close the same day)", "Swing (hold for days)"]).startswith("Intra") else "Swing"
-if style == "Intraday":
-    opts = [0.5, 1, 2, 3, 4, 6] if market == "PSX" else [0.5, 1, 2, 3, 4, 6, 8, 12]
-    hrs = c3.select_slider("3. How long will you hold? (hours)", options=opts, value=2)
-    hold_min, hold_txt = hrs * 60, f"{hrs:g} h"
-else:
-    days = int(c3.number_input("3. How long will you hold? (days)", min_value=1, max_value=60, value=5, step=1))
-    hold_min, hold_txt = days * ps.SESSION_MIN[market], f"{days} day(s)"
-SIG = (market, style, hold_min)
-cur = ps.CURRENCY[market]
-
-mode = st.sidebar.radio("What do you want?", ["Analyse one symbol", "Find best opportunities (ranked)"])
-use_news = st.sidebar.checkbox("Include news and events", value=True)
-amount = st.sidebar.number_input(f"Example amount ({cur}), only to show profit/loss numbers", min_value=0, value=100000, step=10000)
-demo = st.sidebar.checkbox("Demo data (FAKE prices, test only)", value=False)
-SIG = SIG + (demo,)
-if demo:
-    st.error("⚠ DEMO MODE IS ON: all prices below are FAKE, randomly generated. Untick \"Demo data\" in the sidebar for real prices.")
-st.sidebar.caption("The trade plan does not depend on your capital. Whatever you invest, the stop loss and targets are the same in % terms.")
-if market == "PSX":
-    st.sidebar.caption("PSX: only BUY / EXIT ideas (retail short selling is usually impractical).")
+def badge(text, kind):
+    return f'<span class="badge {kind}">{esc(text)}</span>'
 
 
-# ------------------------------------------------------------------ helpers
+def tile(lab, val, sub="", cls=""):
+    return f'<div class="tile {cls}"><div class="lab">{esc(lab)}</div><div class="val">{esc(val)}</div><div class="sub">{esc(sub)}</div></div>'
+
+
 def style_signal(df, col="Direction"):
     sty = df.style
     fn = getattr(sty, "map", None) or sty.applymap
@@ -94,10 +123,9 @@ def render_news(nb, assets=True):
     st.caption("Mood is keyword-based. Read the headlines yourself, especially for intraday trades.")
 
 
-
 def show_prediction(sym, results, key, hold=None, default_tf=None):
     """Predicted candles for the holding horizon, on any timeframe (intraday candles are simulated from daily data if needed)."""
-    hold = hold or hold_min
+    hold = hold or 240
     if not hasattr(ps, "forecast_candles"):
         st.error("Your psx_scanner.py on GitHub is the OLD version (it has no prediction code). Replace psx_scanner.py with the new file, "
                  "then reboot the app (Manage app > Reboot).")
@@ -188,24 +216,43 @@ def _predict(sym, avail, pick, hold):
 """)
 
 
-def render_idea(o, key="x", chart=True):
-    """One trade idea: headline, plan, checks, news, optional chart."""
+
+
+def render_hero(o, name="", chg=""):
+    p, side = o["plan"], o["side"]
+    dname = ps.dir_name(o["market"], side)
+    kind = "buy" if side > 0 and o["valid"] else "sell" if side < 0 else "wait"
+    wc = f"{o['bt']['pw'] * 100:.0f}% (n={o['bt']['n']})" if o.get("bt") else "-"
+    left = (f'<div class="sym">{esc(o["sym"])} <span style="font-size:1rem;opacity:.7">{esc(name)}</span></div>'
+            f'<div class="px">{ps.fp(o["px"], o["dec"])} {cur if o["market"] == "PSX" else ""} {esc(chg)}</div>'
+            f'<div style="margin-top:8px">{badge(dname, kind)}{badge("Grade " + o["grade"], "info")}{badge("Best horizon: " + o["hlabel"], "info")}'
+            f'{badge("Chart " + o["tf"], "na")}</div>')
+    right = f'<div class="score">{o["rank"]:.0f}<span style="font-size:1rem;opacity:.6">/100</span></div><div class="sub">rank score</div><div class="sub">win chance {wc}</div>'
+    st.markdown(f'<div class="hero"><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"><div>{left}</div><div>{right}</div></div></div>',
+                unsafe_allow_html=True)
+
+
+def render_idea(o, key="x", chart=True, name="", chg=""):
+    """One trade idea: hero card, plan tiles, horizon comparison, checks, news, optional chart."""
     p, dec = o["plan"], o["dec"]
-    name = ps.dir_name(o["market"], o["side"])
-    if not o["side"]:
-        st.info(f"**No clear trade** for a {hold_txt} hold (combined score {o['final']:+.0f}). Waiting is a valid position.")
+    if not o["side"] or not p:
+        st.markdown(f'<div class="card">{badge("NO TRADE", "wait")} No clear trade at any holding time (best combined score {o["final"]:+.0f}). '
+                    f'Waiting is a valid position.</div>', unsafe_allow_html=True)
         return
-    box = st.success if (o["valid"] and o["side"] > 0) else st.error if (o["valid"] and o["side"] < 0) else st.warning
-    wc = o["bt"]["pw"] * 100 if o["bt"] else 0
-    box(f"**{name} {o['sym']}**  |  grade **{o['grade']}**  |  rank score **{o['rank']:.0f}/100**  |  chart timeframe {o['tf']}  |  "
-        f"estimated chance of reaching T1 before SL: **{wc:.0f}%** (n={o['bt']['n']} similar past signals)")
+    render_hero(o, name, chg)
     if not o["valid"]:
         st.caption("Not ranked as a trade because: " + "; ".join(o["why_not"]))
+    pct = lambda v: f"{100 * (v - p['entry']) / p['entry']:+.2f}%"
     cols = st.columns(4)
-    for col, lab, v in zip(cols, ("Entry", "Stop loss", "Target 1", "Target 2"), (p["entry"], p["sl"], p["t1"], p["t2"])):
-        col.metric(lab, ps.fp(v, dec), f"{100 * (v - p['entry']) / p['entry']:+.2f}%" if lab != "Entry" else None, delta_color="off")
-    st.caption(f"Reward:risk to T1 = {p['tm']:.1f}x  |  T1 expected in {ps.fmt_dur(o['t1_min'], o['market'])}, T2 in {ps.fmt_dur(o['t2_min'], o['market'])}  |  "
-               f"**Time-stop:** if T1 is not hit within {hold_txt}, exit." + (f"  |  {o['note']}" if o["note"] else ""))
+    for col, (lab, v, cls) in zip(cols, (("Entry", p["entry"], ""), ("Stop loss", p["sl"], "r"), ("Target 1", p["t1"], "g"), ("Target 2", p["t2"], "g"))):
+        col.markdown(tile(lab, ps.fp(v, dec), "" if lab == "Entry" else pct(v), cls), unsafe_allow_html=True)
+    cols = st.columns(4)
+    cols[0].markdown(tile("Reward : risk", f"{p['tm']:.1f}x", "to Target 1"), unsafe_allow_html=True)
+    cols[1].markdown(tile("Target 1 in", ps.fmt_dur(o["t1_min"], o["market"]).replace("~", ""), "expected"), unsafe_allow_html=True)
+    cols[2].markdown(tile("Target 2 in", ps.fmt_dur(o["t2_min"], o["market"]).replace("~", ""), "expected"), unsafe_allow_html=True)
+    cols[3].markdown(tile("Time-stop", o["hlabel"], "exit if T1 not hit"), unsafe_allow_html=True)
+    if o.get("note"):
+        st.caption(o["note"])
     if amount:
         rp = 100 * p["risk"] / p["entry"]
         g1, g2 = 100 * abs(p["t1"] - p["entry"]) / p["entry"], 100 * abs(p["t2"] - p["entry"]) / p["entry"]
@@ -213,8 +260,11 @@ def render_idea(o, key="x", chart=True):
                    f"T1 gains about {amount * g1 / 100:,.0f}, T2 about {amount * g2 / 100:,.0f}.")
     for w in o["warn"]:
         st.warning(w)
+    if o.get("fund") and o["fund"].get("st3"):
+        v = o["fund"]
+        st.markdown(f'**Fundamentals:** 6-12 months {badge(v["st12"], STANCE_CLS[v["st12"]])} long term {badge(v["stL"], STANCE_CLS[v["stL"]])}', unsafe_allow_html=True)
     if o["checks"]:
-        st.write("  ".join(("✅ " if ok else "❌ ") + lab for lab, ok in o["checks"]))
+        st.markdown("".join(f'<span class="chip {"ok" if ok else "bad"}">{"✅" if ok else "❌"} {esc(lab)}</span>' for lab, ok in o["checks"]), unsafe_allow_html=True)
     if o["setups"]:
         st.write("**Intraday setups:** " + "; ".join(f"{n} ({nt})" for n, p_, nt in o["setups"] if p_ * o["side"] > 0))
     pri = o["pri"]
@@ -224,80 +274,130 @@ def render_idea(o, key="x", chart=True):
         (st.warning if "CONFLICT" in o["news_note"] else st.caption)(f"News: {o['news_label']} ({o['news_comb']:+.0f}). {o['news_note']}")
         for f in o["flags"][:2]:
             st.caption("Event: " + md(f["title"]))
+    if o.get("alts"):
+        with st.expander("⏱ How each holding time scored (the best one is chosen for you)"):
+            rows = [{"Holding time": a["label"], "Rank": round(a["rank"]) if a["side"] else 0,
+                     "Verdict": ("★ BEST" if a["label"] == o["hlabel"] else "setup OK" if a["valid"] else "no clean setup" if not a["side"] else "weak setup")} for a in o["alts"]]
+            st.dataframe(pd.DataFrame(rows), hide_index=True, column_config={"Rank": st.column_config.ProgressColumn("Rank", min_value=0, max_value=100, format="%d")})
     if chart:
         show_fig(o["sym"], o["chart_r"])
+
+
+def render_fund(v, key="f"):
+    if not v:
+        st.info("Fundamental data is not available right now.")
+        return
+    if v.get("alt"):
+        st.info("Crypto and forex have no company accounts, so this view is built only from news, central-bank tone and macro mood (limited, treat it as context).")
+    cols = st.columns(3)
+    for col, (lab, k) in zip(cols, (("Next ~3 months", "3"), ("6 to 12 months", "12"), ("2 to 5 years", "L"))):
+        sc, stn = v.get("s" + k), v.get("st" + k, "No data")
+        col.markdown(f'<div class="card"><div class="fh">{lab}</div><div class="fs">{"-" if sc is None else f"{sc:.0f}"}<span class="fh">/100</span></div>'
+                     f'{badge(stn, STANCE_CLS.get(stn, "na"))}</div>', unsafe_allow_html=True)
+    if v["st3"] in ("Weak", "Avoid"):
+        st.error(f"🚫 Avoid for the next ~3 months: {v.get('sector') or ''} looks unfavourable right now (see the reasons below).")
+    elif v["st3"] == "Positive":
+        st.success("✅ Fundamentals and news support this for the next ~3 months.")
+    for title, reasons in v.get("why_h", {}).items():
+        if reasons:
+            with st.expander(f"Why: {title}", expanded=(title == "3 months")):
+                for tone, text in reasons:
+                    st.write(f"{ps._icon(tone)} {md(text)}")
+    m = v.get("metrics") or {}
+    if m:
+        fm = lambda x, f: "-" if x is None or pd.isna(x) else f.format(x)
+        rows = [("Price", fm(m.get("close"), "{:,.2f}")), ("Market cap (PKR bn)", fm(None if m.get("mcap") is None else m["mcap"] / 1e9, "{:,.1f}")),
+                ("P/E", fm(m.get("pe"), "{:.1f}")), ("EPS", fm(m.get("eps"), "{:.2f}")), ("EPS growth yoy", fm(m.get("eps_g"), "{:+.0f}%")),
+                ("Sales growth yoy", fm(m.get("rev_g"), "{:+.0f}%")), ("Dividend yield", fm(m.get("div"), "{:.1f}%")), ("Price/Book", fm(m.get("pb"), "{:.2f}")),
+                ("Debt/Equity", fm(m.get("de"), "{:.2f}")), ("Return on equity", fm(m.get("roe"), "{:.1f}%")), ("Net margin", fm(m.get("nm"), "{:.1f}%"))]
+        st.markdown(f"**{esc(v.get('name', ''))}**  ·  sector: {esc(v.get('sector', ''))}  ·  {esc(v.get('industry', ''))}")
+        st.dataframe(pd.DataFrame(rows, columns=["Metric", "Value"]), hide_index=True)
+    hs = v.get("hist")
+    if hs:
+        st.markdown(f"#### Multi-year history ({v.get('hist_src')})")
+        tb = hs["table"].copy()
+        tb.index = tb.index.astype(int)
+        st.dataframe(tb.round(2))
+        cols_ = [c for c in ("eps", "profit") if c in tb.columns]
+        if cols_:
+            st.bar_chart(tb[[cols_[0]]])
+        if hs.get("cagr") is not None:
+            st.caption(f"Earnings growth per year over the period: {hs['cagr']:+.1f}%")
+    elif v.get("hist_src"):
+        st.caption(f"Multi-year profit history: {v['hist_src']}")
+    if v.get("policy"):
+        st.markdown("#### Policy / regulation headlines")
+        headlines(v["policy"], 6)
+    if v.get("gaps"):
+        st.caption("Missing data (scores use what is available): " + ", ".join(v["gaps"]))
+    st.caption("Fundamental scores compare the stock with its own sector peers and its own history. They describe business conditions and news, not a price promise. "
+               "Not financial advice.")
 
 
 # ------------------------------------------------------------------ single symbol
 def render_single(out):
     res, o, sym = out["results"], out["opp"], out["sym"]
-    price = o["px"]
     d1 = next((r for r in res if r["tf"] == "1D"), None)
     chg = ""
     if d1 is not None and len(d1["d"]) > 1:
         c = d1["d"].close
-        chg = f"{100 * (c.iloc[-1] / c.iloc[-2] - 1):+.2f}% last daily candle   |   "
-    st.subheader(f"{sym}   {ps.fp(price, o['dec'])} {cur if out['market'] == 'PSX' else ''}")
-    st.caption(f"{chg}data to {res[0]['d'].index[-1]:%d %b %H:%M}   |   {out['style']} idea for a {hold_txt} hold")
+        chg = f"{100 * (c.iloc[-1] / c.iloc[-2] - 1):+.2f}% today"
+    nm = (out.get("fund") or {}).get("name", "") if out["market"] == "PSX" else ""
+    st.caption(f"data to {res[0]['d'].index[-1]:%d %b %H:%M}   |   mode: {out['mode']}")
     if out["tick_info"]:
         st.caption(out["tick_info"])
     if out.get("fallback"):
-        st.warning("Live intraday candles are not available right now (market closed or feed empty). This idea uses PREVIOUS DAYS' "
-                   "daily chart for a 1-day hold. Confirm at the next market open.")
+        st.warning("Live intraday candles are not available right now (market closed or feed empty). The plan uses the daily chart as a next-session plan. "
+                   "Confirm after the market opens.")
     lq = o.get("live")
     if out["market"] == "PSX":
         if lq and lq.get("close"):
-            st.caption(f"Live price check (TradingView, {pd.Timestamp.now(tz=ps.TZ):%H:%M}): {lq['close']:,.2f}  |  today's range {lq['low']:,.2f} to {lq['high']:,.2f}. Today's candle was updated with it.")
-        else:
-            st.warning("Live price could not be fetched, so the last price may be from the previous session. "
-                       + (" | ".join(out.get("errs") or [])[:240]))
-    if out["style"] == "Intraday" or out.get("fallback"):
-        for tf, w in out["why"].items():
-            st.caption(f"{tf} skipped: {w}")
-    for nt in out.get("notes", []):
-        if "Yahoo" in nt:
-            st.info(nt)
-    t1, tp, t2, t3, t4 = st.tabs(["🎯 Trade idea", "🔮 Prediction", "📊 All timeframes", "🕯 Charts and patterns", "📰 News and events"])
+            st.caption(f"Live price check (TradingView, {pd.Timestamp.now(tz=ps.TZ):%H:%M}): {lq['close']:,.2f}  |  today's range {lq['low']:,.2f} to {lq['high']:,.2f}.")
+        elif out.get("errs"):
+            st.caption("Live price check unavailable: " + " | ".join(out["errs"])[:200])
+    t1, tp, tf_, t2, t3, t4 = st.tabs(["🎯 Trade idea", "🔮 Prediction", "🏛 Fundamentals", "📊 Timeframes", "🕯 Charts and patterns", "📰 News and events"])
     with t1:
-        render_idea(o, "single")
+        render_idea(o, "single", True, nm, chg)
         if o["daily"]:
             st.caption(f"Daily trend: {o['daily']}")
     with tp:
-        dflt = o["tf"] if style == "Intraday" and o["tf"] in [r["tf"] for r in res] else None
-        show_prediction(sym, res, "single", default_tf=dflt)
+        alts = o.get("alts") or [dict(label=o["hlabel"], hold=o["hold_min"])]
+        labs = [a["label"] for a in alts]
+        hz = st.selectbox("Prediction horizon (default = best holding time)", labs, index=labs.index(o["hlabel"]) if o["hlabel"] in labs else 0, key="hz_single")
+        hold = next(a["hold"] for a in alts if a["label"] == hz)
+        dflt = o["tf"] if o["tf"] in [r["tf"] for r in res] and hold <= 360 else None
+        show_prediction(sym, res, "single", hold=hold, default_tf=dflt)
+    with tf_:
+        if out.get("fund_err"):
+            st.warning("Fundamental data could not be loaded: " + out["fund_err"])
+        render_fund(out.get("fund"), "single")
     with t2:
         rows = []
         for r in res:
             p, bt = r["plan"], r["bt"]
             rows.append({"TF": r["tf"], "Type": r["kind"], "Direction": ps.dir_name(out["market"], r["side"]), "Score": round(r["score"]),
                          "Entry": ps.fp(p and p["entry"], r["dec"]), "SL": ps.fp(p and p["sl"], r["dec"]), "T1": ps.fp(p and p["t1"], r["dec"]),
-                         "T2": ps.fp(p and p["t2"], r["dec"]), "Past T1 hit": f"{bt['win']:.0f}% (n={bt['n']})" if bt and bt["n"] else "-",
-                         "Candles": r["nbars"]})
+                         "T2": ps.fp(p and p["t2"], r["dec"]), "Past T1 hit": f"{bt['win']:.0f}% (n={bt['n']})" if bt and bt["n"] else "-", "Candles": r["nbars"]})
         st.markdown("#### Each timeframe on its own")
         st.dataframe(style_signal(pd.DataFrame(rows)), hide_index=True)
         frows = [{"Horizon": r["fc"]["label"], "TF": r["tf"], "Bias": r["fc"]["bias"], "Chance up": f"{r['fc']['pu']:.0f}%",
-                  "Likely range (50%)": f"{ps.fp(r['fc']['lo'], r['dec'])} to {ps.fp(r['fc']['hi'], r['dec'])}",
-                  "Median move": f"{r['fc']['med']:+.2f}%", "Basis": r["fc"]["basis"]} for r in res if r["fc"]]
-        st.markdown("#### Short-term prediction")
+                  "Likely range (50%)": f"{ps.fp(r['fc']['lo'], r['dec'])} to {ps.fp(r['fc']['hi'], r['dec'])}", "Median move": f"{r['fc']['med']:+.2f}%",
+                  "Basis": r["fc"]["basis"]} for r in res if r["fc"]]
+        st.markdown("#### Quick historical outlook")
         st.dataframe(pd.DataFrame(frows), hide_index=True)
-        st.caption("Range = where price landed half the time after similar setups on this symbol. Not a guarantee.")
         if out["psess"]:
             y = out["psess"][0]
-            pos = "above yesterday's high" if price > y["high"] else "below yesterday's low" if price < y["low"] else "inside yesterday's range"
-            st.markdown("**Previous sessions:** " + "  |  ".join(f"{p['date']:%d %b}: H {p['high']:,.2f} L {p['low']:,.2f} C {p['close']:,.2f}"
-                                                                for p in out["psess"]) + f"  → price is **{pos}**")
+            pos = "above yesterday's high" if o["px"] > y["high"] else "below yesterday's low" if o["px"] < y["low"] else "inside yesterday's range"
+            st.markdown("**Previous sessions:** " + "  |  ".join(f"{p['date']:%d %b}: H {p['high']:,.2f} L {p['low']:,.2f} C {p['close']:,.2f}" for p in out["psess"]) + f"  → price is **{pos}**")
     with t3:
         tabs = st.tabs([r["tf"] for r in res])
         for tab, r in zip(tabs, res):
             with tab:
                 show_fig(sym, r)
                 x = r["d"].iloc[-1]
-                st.caption(f"RSI {x.rsi:.0f}  |  ADX {x.adx:.0f}  |  ATR {ps.fp(x.atr, r['dec'])}  |  Support {ps.fp(r['sr']['sup'], r['dec'])}  |  "
-                           f"Resistance {ps.fp(r['sr']['res'], r['dec'])}")
+                st.caption(f"RSI {x.rsi:.0f}  |  ADX {x.adx:.0f}  |  ATR {ps.fp(x.atr, r['dec'])}  |  Support {ps.fp(r['sr']['sup'], r['dec'])}  |  Resistance {ps.fp(r['sr']['res'], r['dec'])}")
                 st.write("**Candlestick patterns:** " + (", ".join(r["candles"]) or "none"))
                 st.write("**Chart patterns:** " + ("; ".join(f"{n} ({b}) {note}" for n, b, note in r["chart"]) or "none"))
-                if r.get("warn"):
-                    st.warning(r["warn"])
     with t4:
         render_news(out["nw"])
 
@@ -308,72 +408,142 @@ def render_scan(R):
         st.error(f"No symbol had usable data. Likely the market is closed or the data feed returned nothing. Skipped: {R['skipped']}")
         return
     sk = ", ".join(f"{k} {v}" for k, v in R["skipped"].items() if v)
-    st.caption(f"{ps.MARKETS[R['market']]}  |  {R['style']} for a {hold_txt} hold  |  scanned {len(R['uni'])}, analysed {R['n']}"
-               + (f", skipped: {sk}" if sk else "") + f"  |  data to {R['last_ts']:%d %b %H:%M}  |  {R['secs']:.0f}s")
+    rk = R["ranked"]
+    k = st.columns(4)
+    k[0].markdown(tile("Scanned / analysed", f"{len(R['uni'])} / {R['n']}", (f"skipped: {sk}" if sk else "all downloaded")), unsafe_allow_html=True)
+    k[1].markdown(tile("Opportunities found", str(len(rk)), f"{sum(1 for o in rk if o['grade'] == 'A')} grade A"), unsafe_allow_html=True)
+    k[2].markdown(tile("Best pick", rk[0]["sym"] if rk else "-", f"{rk[0]['hlabel']} horizon" if rk else "none right now", "g" if rk else ""), unsafe_allow_html=True)
+    k[3].markdown(tile("Data to", f"{R['last_ts']:%d %b %H:%M}", f"{R['secs']:.0f}s scan"), unsafe_allow_html=True)
     if R.get("fallback_n"):
-        st.warning(f"5-minute candles could not be downloaded from TradingView / PSX for {R['fallback_n']} symbols"
-                   + (f" ({R['feed_err']})" if R.get("feed_err") else "") + ". For those, the plan is built from ALL available daily history "
-                   "(patterns, indicators, support/resistance on the daily chart) as a NEXT-SESSION intraday plan: tight stop, nearby targets. "
-                   "Confirm the entry after the market opens.")
+        st.warning(f"5-minute candles could not be downloaded for {R['fallback_n']} symbols" + (f" ({R['feed_err']})" if R.get("feed_err") else "") +
+                   ". For those, the plan is built from the daily chart as a NEXT-SESSION plan. Confirm the entry after the market opens.")
     t1, t2, t3 = st.tabs(["🏆 Ranked opportunities", "👀 Watchlist", "📰 Market and world news"])
     with t1:
-        rk = R["ranked"]
         if not rk:
-            st.info("No symbol passed all filters for this holding time. That is normal: most of the time there is no clean setup. "
-                    "Check the Watchlist tab, or try a different holding time.")
+            st.info("No symbol passed all filters right now. That is normal: most of the time there is no clean setup. Check the Watchlist tab.")
         else:
-            st.markdown("Ranked best first. Rank score blends signal strength, how often similar setups reached the target on that symbol's own history, "
-                        "agreement between timeframes, risk checks and news.")
+            render_hero(rk[0])
             rows = [{"#": i, "Grade": o["grade"], "Symbol": o["sym"], "Direction": ps.dir_name(o["market"], o["side"]), "Rank": round(o["rank"]),
-                     "Win chance": f"{o['bt']['pw'] * 100:.0f}% (n={o['bt']['n']})", "Entry": ps.fp(o["plan"]["entry"], o["dec"]),
+                     "Win chance %": round(o["bt"]["pw"] * 100), "Best horizon": o["hlabel"], "Entry": ps.fp(o["plan"]["entry"], o["dec"]),
                      "SL": ps.fp(o["plan"]["sl"], o["dec"]), "T1": ps.fp(o["plan"]["t1"], o["dec"]), "T2": ps.fp(o["plan"]["t2"], o["dec"]),
-                     "Hold to T1": ps.fmt_dur(o["t1_min"], o["market"]),
+                     "T1 in": ps.fmt_dur(o["t1_min"], o["market"]).replace("~", ""),
                      "Why": ", ".join([n for n, p_, _ in o["setups"] if p_ * o["side"] > 0] + [n for n, b, _ in o["pri"]["chart"]
-                                                                                           if b == ("bull" if o["side"] > 0 else "bear")])[:48] or "trend + momentum",
-                     "News": o.get("news_label", "-")} for i, o in enumerate(rk, 1)]
-            st.dataframe(style_signal(pd.DataFrame(rows)), hide_index=True)
+                                                                                           if b == ("bull" if o["side"] > 0 else "bear")])[:44] or "trend + momentum",
+                     "News": o.get("news_label", "-"), "Fundamental 6-12m": (o.get("fund") or {}).get("st12", "-")} for i, o in enumerate(rk, 1)]
+            st.dataframe(style_signal(pd.DataFrame(rows)), hide_index=True,
+                         column_config={"Rank": st.column_config.ProgressColumn("Rank", min_value=0, max_value=100, format="%d"),
+                                        "Win chance %": st.column_config.ProgressColumn("Win chance %", min_value=0, max_value=100, format="%d")})
             if R["market"] == "PSX":
-                st.caption("PSX list shows BUY ideas only.")
+                st.caption("PSX list shows BUY ideas only. Each stock is shown with its own best holding time.")
             for i, o in enumerate(rk, 1):
-                with st.expander(f"#{i}  {o['grade']}  {o['sym']}  {ps.dir_name(o['market'], o['side'])}  {ps.fp(o['px'], o['dec'])}  (rank {o['rank']:.0f})",
-                                 expanded=(i == 1)):
+                with st.expander(f"#{i}  {o['grade']}  {o['sym']}  {ps.dir_name(o['market'], o['side'])}  {ps.fp(o['px'], o['dec'])}  ·  {o['hlabel']}  ·  rank {o['rank']:.0f}", expanded=(i == 1)):
                     render_idea(o, f"rk{i}", chart=(i <= 3))
                     if i <= 3:
-                        st.markdown("**🔮 Predicted candles for your holding time**")
-                        show_prediction(o["sym"], o["results"], f"rk{i}", default_tf=o["tf"] if style == "Intraday" and o["tf"] != "1D" else None)
-                    if i > 3 and st.checkbox("Show chart", key=f"chart{i}"):
+                        st.markdown("**🔮 Predicted candles for its best holding time**")
+                        show_prediction(o["sym"], o["results"], f"rk{i}", hold=o["hold_min"], default_tf=o["tf"] if o["tf"] != "1D" and o["hold_min"] <= 360 else None)
+                    elif st.checkbox("Show chart", key=f"chart{i}"):
                         show_fig(o["sym"], o["chart_r"])
-            csv = pd.DataFrame([dict(rank=i, symbol=o["sym"], direction=ps.dir_name(o["market"], o["side"]), grade=o["grade"], score=round(o["rank"]),
-                                     price=o["px"], entry=o["plan"]["entry"], sl=o["plan"]["sl"], t1=o["plan"]["t1"], t2=o["plan"]["t2"],
-                                     win_chance_pct=round(o["bt"]["pw"] * 100), timeframe=o["tf"], hold=hold_txt) for i, o in enumerate(rk, 1)])
+            csv = pd.DataFrame([dict(rank=i, symbol=o["sym"], direction=ps.dir_name(o["market"], o["side"]), grade=o["grade"], score=round(o["rank"]), price=o["px"],
+                                     entry=o["plan"]["entry"], sl=o["plan"]["sl"], t1=o["plan"]["t1"], t2=o["plan"]["t2"], win_chance_pct=round(o["bt"]["pw"] * 100),
+                                     best_horizon=o["hlabel"]) for i, o in enumerate(rk, 1)])
             st.download_button("Download ranking (CSV)", csv.to_csv(index=False), "ranked_opportunities.csv", "text/csv")
         if R["avoid"]:
             st.markdown("**🔴 Weak, avoid or exit:** " + ", ".join(f"{o['sym']} ({o['final']:+.0f})" for o in R["avoid"]))
     with t2:
         if R["watch"]:
             st.markdown("Close to a setup but something is missing. Wait for confirmation.")
-            st.dataframe(pd.DataFrame([{"Symbol": o["sym"], "Lean": ps.dir_name(o["market"], 1 if o["final"] > 0 else -1) if o["final"] else "-",
-                                        "Score": round(o["final"]), "Price": ps.fp(o["px"], o["dec"]),
-                                        "Missing": "; ".join(o["why_not"] or [lab for lab, ok in o["checks"] if not ok][:3])[:90]} for o in R["watch"]]),
-                         hide_index=True)
+            st.dataframe(pd.DataFrame([{"Symbol": o["sym"], "Lean": ps.dir_name(o["market"], 1 if o["final"] > 0 else -1), "Score": round(o["final"]),
+                                        "Price": ps.fp(o["px"], o["dec"]), "Missing": "; ".join(o["why_not"] or [lab for lab, ok in o["checks"] if not ok][:3])[:90]}
+                                       for o in R["watch"]]), hide_index=True)
         else:
             st.info("Nothing on the watchlist right now.")
     with t3:
-        st.markdown("#### Market, economy and world headlines")
         render_news(R["ctx"], assets=False)
 
 
+# ------------------------------------------------------------------ fundamentals + sectors page
+def render_sectors(S):
+    if not S:
+        st.info("No sector data.")
+        return
+    avoid = [x["sector"] for x in S if x["stance"] in ("Weak", "Avoid")]
+    favour = [x["sector"] for x in S if x["stance"] == "Positive"]
+    if favour:
+        st.success("✅ Favoured for the next 1-3 months: " + ", ".join(favour))
+    if avoid:
+        st.error("🚫 Avoid / be careful for the next 1-3 months: " + ", ".join(avoid))
+    st.dataframe(pd.DataFrame([{"Sector": x["sector"], "Stocks": x["n"], "Outlook": x["stance"], "Score": round(x["score"]) if x["score"] is not None else 0,
+                                "News mood": round(x["mood"]), "Median P/E": None if pd.isna(x["pe"]) else round(x["pe"], 1),
+                                "Median EPS growth %": None if pd.isna(x["eps_g"]) else round(x["eps_g"]), "Median div yield %": None if pd.isna(x["div"]) else round(x["div"], 1)}
+                               for x in S]), hide_index=True,
+                 column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%d")})
+    for x in S:
+        with st.expander(f"{x['sector']}  ·  {x['stance']}  ·  {x['n']} stocks"):
+            st.markdown(badge(x["stance"], STANCE_CLS.get(x["stance"], "na")), unsafe_allow_html=True)
+            for r_ in x["reasons"]:
+                st.write("• " + md(r_))
+            if x["policy"]:
+                st.markdown("**Policy / regulation headlines**")
+                headlines(x["policy"], 4)
+            elif x["items"]:
+                headlines(x["items"], 4)
+
+
+def page_fundamentals():
+    if market == "PSX":
+        st.markdown("### Sector outlook for the next 1-3 months")
+        st.caption("Built from the last weeks of sector news (policy, duties, prices, regulation) plus the sector's earnings growth and valuation. "
+                   "Use it to avoid sectors with bad news flow, for example a refinery policy change.")
+        if st.button("Load sector outlook", type="primary", key="btn_sect"):
+            with st.spinner("Reading sector news and company data (20 to 60 seconds)..."):
+                try:
+                    st.session_state["sect"] = dict(sig=SIG, S=ps.sector_outlook(demo=demo), top=ps.top_fundamental(ps.demo_fund_df() if demo else ps.fund_universe(), 15))
+                except Exception as e:
+                    st.session_state.pop("sect", None)
+                    st.error(f"Sector data could not be loaded: {e}")
+        sct = st.session_state.get("sect")
+        if sct and sct["sig"] == SIG:
+            render_sectors(sct["S"])
+            st.markdown("### Best fundamental stocks (6 to 12 months)")
+            st.caption("Ranked on valuation, growth and quality versus sector peers. News is not included here: open a stock below for the full view.")
+            st.dataframe(pd.DataFrame([{"Symbol": r["sym"], "Company": r["name"], "Sector": r["sector"], "Score 6-12m": round(r["s12"]), "Score long term": None if r["sL"] is None else round(r["sL"]),
+                                        "P/E": None if r["pe"] is None or pd.isna(r["pe"]) else round(r["pe"], 1), "ROE %": None if r["roe"] is None or pd.isna(r["roe"]) else round(r["roe"], 1),
+                                        "EPS growth %": None if r["eps_g"] is None or pd.isna(r["eps_g"]) else round(r["eps_g"]),
+                                        "Div yield %": None if r["div"] is None or pd.isna(r["div"]) else round(r["div"], 1)} for r in sct["top"]]), hide_index=True,
+                         column_config={"Score 6-12m": st.column_config.ProgressColumn("Score 6-12m", min_value=0, max_value=100, format="%d")})
+    st.markdown("### Fundamental analysis of one symbol")
+    ex = {"PSX": "OGDC, PPL, HUBC", "Crypto": "BTC, ETH, SOL", "Forex": "EURUSD, USDJPY, XAUUSD"}[market]
+    fs = st.text_input(f"Symbol (e.g. {ex})", value={"PSX": "OGDC", "Crypto": "BTC", "Forex": "EURUSD"}[market], key=f"fsym_{market}").strip().upper()
+    if st.button("Analyse fundamentals", type="primary", key="btn_fund"):
+        with st.spinner("Loading valuation, profit history and sector news..."):
+            try:
+                v = ps.fund_snapshot(market, fs if market == "PSX" else (ps.show_sym(market, ps.yf_symbol(market, fs))), None, demo)
+                st.session_state["fsingle"] = dict(sig=SIG, v=v, sym=fs)
+            except Exception as e:
+                st.session_state.pop("fsingle", None)
+                st.error(f"Fundamental data could not be loaded: {e}")
+    fo = st.session_state.get("fsingle")
+    if fo and fo["sig"] == SIG:
+        st.markdown(f"## {fo['sym']}")
+        render_fund(fo["v"], "page")
+
+
+
 # ------------------------------------------------------------------ pages
-if mode == "Analyse one symbol":
+if page.startswith("🔍"):
     ex = {"PSX": "OGDC, PPL, HUBC", "Crypto": "BTC, ETH, SOL", "Forex": "EURUSD, GBPUSD, USDJPY, XAUUSD (gold)"}[market]
-    sym = st.text_input(f"Symbol (e.g. {ex})", value={"PSX": "OGDC", "Crypto": "BTC", "Forex": "EURUSD"}[market],
-                        key=f"sym_{market}").strip().upper()
+    sym = st.text_input(f"Symbol (e.g. {ex})", value={"PSX": "OGDC", "Crypto": "BTC", "Forex": "EURUSD"}[market], key=f"sym_{market}").strip().upper()
     name = st.text_input("Company name for better news matching (optional)", value="").strip() if market == "PSX" else ""
     if st.button("Analyse", type="primary"):
-        with st.spinner("Downloading data and analysing all timeframes..."):
+        with st.spinner("Downloading data, testing every holding time, reading fundamentals and news..."):
             try:
-                o = ps.analyse_symbol(market, sym, style, hold_min, name or None, use_news, demo)
+                o = ps.analyse_symbol(market, sym, mode, name or None, use_news, demo)
                 o["sig"] = SIG
+                try:
+                    o["fund"] = ps.fund_snapshot(market, o["sym"] if market == "PSX" else o["sym"], name or None, demo, daily=next((r["d"] for r in o["results"] if r["tf"] == "1D"), None))
+                    o["opp"]["fund"] = o["fund"]
+                except Exception as e:
+                    o["fund"], o["fund_err"] = None, str(e)[:160]
                 st.session_state["single"] = o
             except SystemExit as e:
                 st.session_state.pop("single", None)
@@ -386,16 +556,16 @@ if mode == "Analyse one symbol":
         if out["sig"] == SIG:
             render_single(out)
         else:
-            st.info("You changed market, style or holding time. Press **Analyse** again.")
-else:
-    st.write(f"Scans many {ps.MARKETS[market]} symbols, builds a trade plan sized to your **{hold_txt}** holding time, and ranks the best first.")
+            st.info("You changed market, style or demo mode. Press **Analyse** again.")
+elif page.startswith("🏆"):
+    st.write(f"Scans {ps.MARKETS[market]} symbols, finds each symbol's **own best holding time** (30 minutes to 10 days), and ranks the best first.")
     top = st.slider("How many top opportunities to show", 3, 20, 10)
     custom = st.text_input("Only these symbols (optional, space separated)", value="").upper().split()
-    min_turn, all_psx, limit = 0.0, False, 0
+    all_psx, limit = False, 0
     if market == "PSX":
-        all_psx = st.checkbox("Scan ALL PSX symbols (slow, several minutes)", value=False)
+        all_psx = st.checkbox("Scan ALL PSX symbols, most traded first (slow, several minutes)", value=False)
         if all_psx:
-            limit = int(st.number_input("Scan only first N symbols (0 = all)", min_value=0, value=0, step=50))
+            limit = int(st.number_input("Scan only the first N symbols (0 = all)", min_value=0, value=150, step=50))
     if st.button("Find best opportunities", type="primary"):
         bar = st.progress(0.0, text="Starting...")
 
@@ -403,7 +573,7 @@ else:
             bar.progress(min(done / max(total, 1), 1.0), text=f"{label} {done}/{total}")
 
         try:
-            R = ps.scan_best(market, style, hold_min, top, demo, custom, int(min_turn * 1e6), all_psx, limit, use_news, cb)
+            R = ps.scan_best(market, mode, top, demo, custom, all_psx, limit, use_news, cb)
             R["sig"] = SIG
             st.session_state["scan"] = R
         except SystemExit as e:
@@ -416,4 +586,6 @@ else:
         if R["sig"] == SIG:
             render_scan(R)
         else:
-            st.info("You changed market, style or holding time. Press **Find best opportunities** again.")
+            st.info("You changed market, style or demo mode. Press **Find best opportunities** again.")
+else:
+    page_fundamentals()
