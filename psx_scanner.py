@@ -1633,10 +1633,10 @@ def _rss_cached(q, limit=10, ttl=600):
     return items
 
 
-def news_queries(market, sym, name=None):
+def news_queries(market, sym, name=None, sector_q=None):
     if market == "PSX":
         name = name or NAMES.get(sym)
-        sec = next((q for syms, q in SECTORS.values() if sym in syms.split()), "Pakistan stock market sector when:5d")
+        sec = sector_q or next((q for syms, q in SECTORS.values() if sym in syms.split()), "Pakistan stock market sector when:5d")
         return dict(asset=([f'"{name}" when:7d'] if name else []) + [f'"{sym}" PSX when:7d'], sector=[sec],
                     market=['KSE-100 OR "Pakistan Stock Exchange" when:3d'],
                     macro=['State Bank of Pakistan OR IMF Pakistan OR Pakistan budget when:5d'],
@@ -1655,9 +1655,9 @@ def news_queries(market, sym, name=None):
                 macro=["central bank interest rate decision OR NFP OR CPI when:3d"], world=["geopolitics OR oil prices when:3d"])
 
 
-def get_news_bundle(market, sym, name=None, asset=True):
+def get_news_bundle(market, sym, name=None, asset=True, sector_q=None):
     """Headlines in 5 layers: asset, sector, market, macro (economy), world. Scores are keyword-based."""
-    qs = news_queries(market, sym, name)
+    qs = news_queries(market, sym, name, sector_q)
     if not asset:
         qs.pop("asset"), qs.pop("sector")
     errs, groups = [], {}
@@ -2231,10 +2231,496 @@ def analyse_frames(frames, extra=None):
     return results, why
 
 
+# ------------------------------------------------------------------ FUNDAMENTAL ANALYSIS (PSX stocks, sectors, crypto, forex)
+FUND_CANDS = {
+    "name": ["description"], "sector": ["sector"], "industry": ["industry"], "close": ["close"], "mcap": ["market_cap_basic"], "volume": ["volume"],
+    "pe": ["price_earnings_ttm"], "eps": ["earnings_per_share_basic_ttm", "earnings_per_share_diluted_ttm"],
+    "eps_g": ["earnings_per_share_diluted_yoy_growth_ttm", "earnings_per_share_basic_yoy_growth_ttm", "earnings_per_share_diluted_yoy_growth_fy"],
+    "rev_g": ["total_revenue_yoy_growth_ttm", "revenue_growth_ttm_yoy", "total_revenue_yoy_growth_fy"],
+    "div": ["dividends_yield_current", "dividends_yield", "dividend_yield_recent"], "pb": ["price_book_fq", "price_book_ratio"],
+    "de": ["debt_to_equity", "debt_to_equity_fq"], "roe": ["return_on_equity", "return_on_equity_fq"], "roa": ["return_on_assets", "return_on_assets_fq"],
+    "nm": ["net_margin", "net_margin_ttm"], "gm": ["gross_margin", "gross_margin_ttm"], "om": ["operating_margin", "operating_margin_ttm"]}
+TEXT_COLS = {"name", "sector", "industry"}
+_FUND = dict(t=0.0, df=None, cols=None)
+POLICY_RE = re.compile(r"\b(policy|policies|regulat\w*|duty|duties|tax\w*|levy|tariff\w*|subsid\w*|deregulat\w*|ban|circular debt|imf|budget|"
+                       r"price (?:hike|cut|increase|decrease)|margins?|quota|licen[cs]e|nepra|ogra|sbp|fbr|cabinet|ecc)\b", re.I)
+HAWK = re.compile(r"\b(hike|hikes|raise[sd]? (?:interest )?rates?|hawkish|tighten\w*|higher for longer|inflation (?:rises|jumps|accelerat\w*)|strong jobs)\b", re.I)
+DOVE = re.compile(r"\b(cut|cuts|lower(?:s|ed)? (?:interest )?rates?|dovish|eas(?:e|es|ing)|stimulus|recession|weak jobs|inflation (?:falls|slows|cools))\b", re.I)
+
+
+def _tv_post(columns, rng=(0, 1000), sort=None):
+    import json
+    payload = {"columns": columns, "range": list(rng)}
+    if sort:
+        payload["sort"] = sort
+    req = urllib.request.Request("https://scanner.tradingview.com/pakistan/scan", data=json.dumps(payload).encode(),
+                                 headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "ignore"))
+
+
+def fund_columns():
+    """Find which TradingView field names exist (names differ between versions), once per session."""
+    if _FUND["cols"]:
+        return _FUND["cols"]
+
+    def probe(item):
+        metric, aliases = item
+        for al in aliases:
+            try:
+                _tv_post(["name", al], (0, 1))
+                return metric, al
+            except Exception:
+                continue
+        return metric, None
+    ok = {}
+    with _TPE(max_workers=6) as ex:
+        for m, al in ex.map(probe, FUND_CANDS.items()):
+            if al:
+                ok[m] = al
+    if ok:
+        _FUND["cols"] = ok
+    return ok
+
+
+def fund_universe(force=False):
+    """One snapshot of every PSX stock: valuation, growth, profitability, sector. Cached 6 hours."""
+    if _FUND["df"] is not None and not force and time.time() - _FUND["t"] < 6 * 3600:
+        return _FUND["df"]
+    cols = fund_columns()
+    if not cols:
+        raise ValueError("TradingView fundamentals are not reachable from this server")
+    order = list(cols)
+    sort = {"sortBy": cols["mcap"], "sortOrder": "desc"} if "mcap" in cols else None
+    js = _tv_post(["name"] + [cols[m] for m in order], (0, 1000), sort)
+    rows = {}
+    for r in js.get("data", []):
+        sym = r["s"].split(":")[-1]
+        if re.fullmatch(r"[A-Z]{2,10}", sym):
+            rows[sym] = dict(zip(order, r["d"][1:]))
+    df = pd.DataFrame.from_dict(rows, orient="index")
+    for c in df.columns:
+        if c not in TEXT_COLS:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    if "sector" not in df:
+        df["sector"] = "Unknown"
+    df["sector"] = df["sector"].fillna("Unknown")
+    if "industry" not in df:
+        df["industry"] = ""
+    _FUND.update(t=time.time(), df=df)
+    return df
+
+
+def demo_fund_df():
+    rng = np.random.default_rng(5)
+    secs = ["Energy Minerals", "Finance", "Non-Energy Minerals", "Process Industries", "Utilities"]
+    n = 60
+    syms = [f"{a}{b}" for a in "ABCDE" for b in "KLMNOPQRSTUV"][:n]
+    df = pd.DataFrame(dict(name=[f"Company {s}" for s in syms], sector=rng.choice(secs, n), industry=["Oil Refining/Marketing" if i % 9 == 0 else "General" for i in range(n)],
+                           close=rng.uniform(20, 400, n), mcap=rng.uniform(1e9, 5e11, n), volume=rng.uniform(1e5, 1e7, n), pe=rng.uniform(-3, 30, n),
+                           eps=rng.uniform(-2, 40, n), eps_g=rng.uniform(-40, 80, n), rev_g=rng.uniform(-10, 40, n), div=rng.uniform(0, 14, n), pb=rng.uniform(.4, 4, n),
+                           de=rng.uniform(.1, 3, n), roe=rng.uniform(-5, 35, n), roa=rng.uniform(-2, 15, n), nm=rng.uniform(-5, 30, n), gm=rng.uniform(5, 45, n),
+                           om=rng.uniform(0, 35, n)), index=syms)
+    return df
+
+
+def _numtxt(x):
+    if x is None:
+        return np.nan
+    t = str(x).strip().replace(",", "")
+    if t in ("", "-", "--", "nan", "None"):
+        return np.nan
+    neg = t.startswith("(") and t.endswith(")")
+    t = re.sub(r"[^0-9.\-eE]", "", t)
+    try:
+        v = float(t)
+    except ValueError:
+        return np.nan
+    return -abs(v) if neg else v
+
+
+def parse_fin_tables(tables):
+    """Find annual EPS / profit / revenue rows in any tables whose columns contain years."""
+    out = {}
+    for t in tables:
+        if t.shape[1] < 3:
+            continue
+        first = t.columns[0]
+        yrs = {}
+        for c in t.columns[1:]:
+            m = re.search(r"((?:19|20)\d\d)", str(c))
+            if m:
+                yrs[c] = int(m.group(1))
+        if len(yrs) < 2:
+            continue
+        for _, row in t.iterrows():
+            lab = str(row[first]).lower()
+            key = ("eps" if re.search(r"\beps\b|earnings? per share", lab) else "profit" if re.search(r"profit after|net profit|net income|profit for the", lab)
+                   else "revenue" if re.search(r"\bsales\b|revenue|turnover", lab) else None)
+            if key and key not in out:
+                out[key] = {yrs[c]: _numtxt(row[c]) for c in yrs}
+    if not out:
+        return None
+    df = pd.DataFrame(out).sort_index()
+    df.index.name = "year"
+    return df.dropna(how="all")
+
+
+def fund_history(sym):
+    """Several years of EPS / net profit / sales. Tries Yahoo (.KA) then the PSX company page. Returns (DataFrame or None, source or reason)."""
+    reasons = []
+    try:
+        import yfinance as yf
+        inc = yf.Ticker(sym + ".KA").income_stmt
+        if inc is not None and len(inc.columns):
+            rows = {}
+            for key, labs in (("eps", ("Diluted EPS", "Basic EPS")), ("profit", ("Net Income", "Net Income Common Stockholders")), ("revenue", ("Total Revenue", "Operating Revenue"))):
+                for lab in labs:
+                    if lab in inc.index:
+                        rows[key] = {pd.Timestamp(c).year: float(v) for c, v in inc.loc[lab].items() if pd.notna(v)}
+                        break
+            if rows:
+                return pd.DataFrame(rows).sort_index(), "Yahoo (annual statements)"
+        reasons.append("Yahoo has no statements for this stock")
+    except Exception as e:
+        reasons.append(f"Yahoo: {str(e)[:60]}")
+    try:
+        import io
+        req = urllib.request.Request(f"https://dps.psx.com.pk/company/{sym}", headers={"User-Agent": "Mozilla/5.0"})
+        html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+        df = parse_fin_tables(pd.read_html(io.StringIO(html)))
+        if df is not None:
+            return df, "PSX company page"
+        reasons.append("PSX page had no yearly tables")
+    except Exception as e:
+        reasons.append(f"PSX page: {str(e)[:60]}")
+    return None, "; ".join(reasons)
+
+
+def hist_stats(h, daily=None):
+    """Growth, consistency and approximate historical P/E from yearly history."""
+    if h is None or h.empty:
+        return None
+    h = h.copy()
+    for k in ("eps", "profit", "revenue"):
+        if k in h:
+            prev = h[k].shift(1)
+            h[k + "_g"] = (h[k] - prev) / prev.abs().replace(0, np.nan) * 100
+    base = "eps" if "eps" in h and h["eps"].notna().sum() >= 2 else "profit" if "profit" in h and h["profit"].notna().sum() >= 2 else None
+    st_ = dict(table=h, base=base, cagr=None, up_share=None, years=int(h.index.nunique()))
+    if base:
+        s = h[base].dropna()
+        if len(s) >= 3 and s.iloc[0] > 0 and s.iloc[-1] > 0:
+            st_["cagr"] = float(((s.iloc[-1] / s.iloc[0]) ** (1 / (len(s) - 1)) - 1) * 100)
+        g = h[base + "_g"].dropna()
+        if len(g):
+            st_["up_share"] = float((g > 0).mean())
+    if daily is not None and "eps" in h:
+        pe = {}
+        for y, e in h["eps"].dropna().items():
+            px = daily.close[daily.index <= pd.Timestamp(f"{int(y)}-12-31")]
+            if len(px) and e and e > 0:
+                pe[int(y)] = float(px.iloc[-1] / e)
+        h["pe_approx"] = pd.Series(pe)
+    return st_
+
+
+def _pct_rank(series, v, higher_better=True):
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    if len(s) < 5 or v is None or pd.isna(v):
+        return None
+    p = (s < v).mean() * 100 + 0.5 * (s == v).mean() * 100
+    return float(p if higher_better else 100 - p)
+
+
+def _lin(x, x0, y0, x1, y1):
+    if x is None or pd.isna(x):
+        return None
+    t = float(np.clip((x - x0) / (x1 - x0), 0, 1))
+    return float(np.clip(y0 + (y1 - y0) * t, 0, 100))
+
+
+def _avg(parts):
+    p = [(s, w) for s, w in parts if s is not None]
+    return sum(s * w for s, w in p) / sum(w for _, w in p) if p else None
+
+
+def stance(sc):
+    return "No data" if sc is None else "Positive" if sc >= 68 else "Slightly positive" if sc >= 56 else "Neutral" if sc >= 45 else "Weak" if sc >= 33 else "Avoid"
+
+
+def sector_query(sector, industry=""):
+    t = f"{sector} {industry}".lower()
+    rules = [("refin", 'refinery OR "refining margins" OR "oil marketing"'), ("oil", "oil gas exploration OR petroleum prices OR gas prices"),
+             ("bank", 'banks OR "State Bank of Pakistan" OR "policy rate"'), ("financ", 'banks OR "State Bank of Pakistan" OR "policy rate"'),
+             ("insur", "insurance sector"), ("cement", "cement despatches OR cement prices"), ("fertil", "fertilizer OR urea prices"), ("agri", "fertilizer OR urea prices"),
+             ("chemic", "chemicals OR PVC OR polyester"), ("electric", '"power sector" OR IPPs OR "electricity tariff" OR "circular debt"'),
+             ("utilit", '"power sector" OR IPPs OR "electricity tariff" OR "circular debt"'), ("power", '"power sector" OR IPPs OR "electricity tariff"'),
+             ("textile", "textile exports OR cotton prices"), ("pharma", "pharmaceutical OR DRAP drug prices"), ("steel", "steel OR scrap prices"),
+             ("metal", "steel OR metals prices"), ("auto", "auto sales OR car prices"), ("motor", "auto sales OR car prices"),
+             ("software", "IT exports OR technology sector"), ("tech", "IT exports OR technology sector"), ("food", "food OR sugar OR edible oil prices"),
+             ("sugar", "sugar prices OR sugar export"), ("beverage", "food OR beverages"), ("real estate", "real estate OR housing OR construction"),
+             ("paper", "paper OR packaging"), ("glass", "glass OR ceramics"), ("transport", "airline OR shipping OR logistics"), ("mineral", "mining OR minerals")]
+    kw = next((q for k, q in rules if k in t), (sector or "stock market").lower())
+    return f"Pakistan ({kw}) (policy OR duty OR tax OR prices OR demand OR outlook) when:45d"
+
+
+def _icon(tone):
+    return {"good": "🟢", "bad": "🔴"}.get(tone, "⚪")
+
+
+def fundamental_view(sym, df, hist=None, nb=None, daily=None):
+    """Score a PSX stock on valuation, growth, quality and catalysts, then three horizons (about 3 months, 6-12 months, 2-5 years), with reasons."""
+    why = dict(valuation=[], growth=[], quality=[], catalyst=[])
+    row = df.loc[sym] if df is not None and sym in df.index else None
+    gaps, V = [], None
+    G = Q = C = None
+    metrics, sector, industry, name = {}, "Unknown", "", sym
+    hs = hist_stats(hist, daily)
+    if row is not None:
+        g = lambda k: (None if k not in row.index or pd.isna(row[k]) else row[k])
+        sector, industry, name = g("sector") or "Unknown", g("industry") or "", g("name") or sym
+        peers = df[df["sector"] == sector] if sector != "Unknown" else df
+        fin = bool(re.search(r"financ|bank|insur", str(sector), re.I))
+        metrics = {k: g(k) for k in ("close", "mcap", "pe", "eps", "eps_g", "rev_g", "div", "pb", "de", "roe", "roa", "nm", "gm", "om")}
+        # -- valuation
+        pe, parts = g("pe"), []
+        if pe is None:
+            gaps.append("P/E")
+        elif pe <= 0:
+            parts.append((10, .5)); why["valuation"].append(("bad", f"Loss-making: P/E is negative ({pe:.1f}), so there are no earnings to value."))
+        else:
+            pp = peers["pe"][peers["pe"] > 0] if "pe" in peers else pd.Series(dtype=float)
+            pct, ab = _pct_rank(pp, pe, False), _lin(pe, 5, 85, 25, 25)
+            parts.append((ab if pct is None else .6 * pct + .4 * ab, .5))
+            med = pp.median() if len(pp) else np.nan
+            tone = "good" if (pct or ab) >= 60 else "bad" if (pct or ab) <= 35 else "neutral"
+            why["valuation"].append((tone, f"P/E {pe:.1f}" + ((f" vs {sector} median {med:.1f}: " + (f"cheaper than {pct:.0f}% of {len(pp)} sector peers." if pct >= 50 else f"more expensive than {100 - pct:.0f}% of {len(pp)} sector peers.")) if pct is not None else ".")))
+        pb = g("pb")
+        if pb is not None and pb > 0:
+            pct = _pct_rank(peers["pb"][peers["pb"] > 0], pb, False) if "pb" in peers else None
+            sc = _lin(pb, .5, 85, 4, 25) if pct is None else .6 * pct + .4 * _lin(pb, .5, 85, 4, 25)
+            parts.append((sc, .2)); why["valuation"].append(("good" if sc >= 60 else "bad" if sc <= 35 else "neutral", f"Price/Book {pb:.2f}" + ((f" (cheaper than {pct:.0f}% of peers)." if pct >= 50 else f" (more expensive than {100 - pct:.0f}% of peers).") if pct is not None else ".")))
+        dv = g("div")
+        if dv is not None:
+            sc = _lin(dv, 0, 25, 12, 90)
+            parts.append((sc, .3)); why["valuation"].append(("good" if dv >= 6 else "neutral" if dv >= 2 else "bad", f"Dividend yield {dv:.1f}%."))
+        V = _avg(parts)
+        # -- growth
+        gp = []
+        eg, rg = g("eps_g"), g("rev_g")
+        if eg is not None:
+            gp.append((_lin(eg, -30, 10, 50, 90), .4)); why["growth"].append(("good" if eg > 10 else "bad" if eg < -5 else "neutral", f"Earnings per share changed {eg:+.0f}% versus a year ago."))
+        else:
+            gaps.append("EPS growth")
+        if rg is not None:
+            gp.append((_lin(rg, -10, 25, 30, 85), .2)); why["growth"].append(("good" if rg > 10 else "bad" if rg < 0 else "neutral", f"Sales changed {rg:+.0f}% versus a year ago."))
+        if hs and hs["cagr"] is not None:
+            gp.append((_lin(hs["cagr"], -10, 15, 25, 90), .4))
+            why["growth"].append(("good" if hs["cagr"] > 8 else "bad" if hs["cagr"] < 0 else "neutral", f"Earnings grew {hs['cagr']:+.1f}% per year over {hs['years']} years of history."))
+        if hs and hs["up_share"] is not None:
+            gp.append((hs["up_share"] * 100, .2)); why["growth"].append(("good" if hs["up_share"] >= .7 else "bad" if hs["up_share"] <= .4 else "neutral", f"Profit rose in {hs['up_share'] * 100:.0f}% of the past years (consistency)."))
+        G = _avg(gp)
+        # -- quality
+        qp = []
+        roe, nm, de = g("roe"), g("nm"), g("de")
+        if roe is not None:
+            qp.append((_lin(roe, 5, 25, 25, 90), .45)); why["quality"].append(("good" if roe >= 15 else "bad" if roe < 8 else "neutral", f"Return on equity {roe:.1f}%."))
+        if nm is not None:
+            qp.append((_lin(nm, 0, 25, 25, 85), .3)); why["quality"].append(("good" if nm >= 15 else "bad" if nm < 5 else "neutral", f"Net profit margin {nm:.1f}%."))
+        if de is not None and not fin:
+            qp.append((_lin(de, 2.5, 25, .3, 85), .25)); why["quality"].append(("good" if de <= .8 else "bad" if de >= 1.8 else "neutral", f"Debt/Equity {de:.2f}."))
+        Q = _avg(qp)
+        if V is None: gaps.append("valuation")
+    else:
+        gaps.append("stock not found in the fundamentals snapshot")
+    # -- catalyst: sector / company news, policy headlines
+    pol = []
+    if nb and not nb.get("err"):
+        sc = nb["scores"]
+        grp = [(sc.get("asset", 0), .35, bool(nb["groups"].get("asset"))), (sc.get("sector", 0), .4, bool(nb["groups"].get("sector"))),
+               (sc.get("macro", 0), .15, bool(nb["groups"].get("macro"))), (sc.get("world", 0), .1, bool(nb["groups"].get("world")))]
+        used = [(s, w) for s, w, ok in grp if ok]
+        comb = sum(s * w for s, w in used) / sum(w for _, w in used) if used else 0.0
+        C = 50 + .5 * comb
+        for gname, lab in (("sector", "Sector"), ("asset", "Company"), ("macro", "Economy")):
+            sv = sc.get(gname, 0)
+            if nb["groups"].get(gname):
+                why["catalyst"].append(("good" if sv >= 15 else "bad" if sv <= -15 else "neutral", f"{lab} news mood is {news_label(sv)[0].lower()} ({sv:+.0f}) from {len(nb['groups'][gname])} recent headlines."))
+        seen = set()
+        for gname in ("sector", "asset", "macro"):
+            for it in nb["groups"].get(gname, []):
+                if POLICY_RE.search(it["title"]) and it["title"] not in seen:
+                    seen.add(it["title"]); pol.append(it)
+        neg = sum(1 for it in pol if it["s"] < 0)
+        posn = sum(1 for it in pol if it["s"] > 0)
+        C = float(np.clip(C - min(12, 4 * neg) + min(9, 3 * posn), 0, 100))
+        if pol:
+            why["catalyst"].append(("bad" if neg > posn else "good" if posn > neg else "neutral", f"{len(pol)} policy / regulation headlines found ({neg} negative, {posn} positive): see list below."))
+    else:
+        gaps.append("news")
+    s3 = _avg([(C, .5), (G, .3), (V, .2)])
+    s12 = _avg([(V, .35), (G, .35), (Q, .15), (C, .15)])
+    sL = _avg([(Q, .4), (G, .3), (V, .3)])
+    return dict(sym=sym, name=name, sector=sector, industry=industry, V=V, G=G, Q=Q, C=C, s3=s3, s12=s12, sL=sL,
+                st3=stance(s3), st12=stance(s12), stL=stance(sL), why=why, metrics=metrics, hist=hs, hist_src=None, policy=pol[:6], gaps=gaps,
+                why_h={"3 months": why["catalyst"] + why["growth"][:2], "6 to 12 months": why["valuation"] + why["growth"], "2 to 5 years": why["quality"] + why["growth"][2:] + why["valuation"][:1]})
+
+
+def fund_snapshot(market, sym, name=None, demo=False, daily=None):
+    """Everything the Fundamentals tab needs for one symbol."""
+    if market == "PSX":
+        df = demo_fund_df() if demo else fund_universe()
+        if demo and sym not in df.index:
+            sym_ = df.index[0]
+        else:
+            sym_ = sym
+        row = df.loc[sym_] if sym_ in df.index else None
+        sec, ind = (row["sector"], row.get("industry", "")) if row is not None else ("Unknown", "")
+        hist, src = (None, "demo") if demo else fund_history(sym)
+        if demo:
+            yrs = list(range(2021, 2026)); rng = np.random.default_rng(3)
+            hist = pd.DataFrame(dict(eps=np.cumsum(rng.uniform(-1, 6, 5)) + 5, profit=rng.uniform(1e9, 9e9, 5), revenue=rng.uniform(1e10, 9e10, 5)), index=yrs)
+        nb = demo_news_bundle() if demo else get_news_bundle("PSX", sym, name, sector_q=sector_query(sec, ind))
+        v = fundamental_view(sym_, df, hist, nb, daily)
+        v["hist_src"] = src if hist is not None else f"not available ({src})"
+        v["nb"] = nb
+        return v
+    return fundamental_alt(market, sym, demo)
+
+
+def fundamental_alt(market, sym, demo=False):
+    """Crypto / forex: no company accounts exist, so the fundamental view is built from news, central banks and macro mood."""
+    nb = demo_news_bundle() if demo else get_news_bundle(market, sym)
+    sc = nb["scores"]
+    why = dict(valuation=[], growth=[], quality=[], catalyst=[])
+    if nb.get("err"):
+        return dict(sym=sym, market=market, st3="No data", st12="No data", stL="No data", s3=None, s12=None, sL=None, why=why, why_h={}, gaps=["news"], nb=nb, alt=True, policy=[])
+    if market == "Crypto":
+        comb = .5 * sc.get("asset", 0) + .2 * sc.get("market", 0) + .2 * sc.get("macro", 0) + .1 * sc.get("world", 0)
+        for g_, lab in (("asset", "Coin"), ("market", "Crypto market / regulation"), ("macro", "Interest rates and inflation (liquidity)"), ("world", "World events")):
+            if nb["groups"].get(g_):
+                why["catalyst"].append(("good" if sc.get(g_, 0) >= 15 else "bad" if sc.get(g_, 0) <= -15 else "neutral", f"{lab}: news mood {news_label(sc.get(g_, 0))[0].lower()} ({sc.get(g_, 0):+.0f})."))
+    else:
+        pair = sym.replace("/", "")
+        base, quote = (pair[:3], pair[3:6]) if len(pair) == 6 else (pair, "")
+        tone = {}
+        for ccy in (base, quote):
+            heads = [i for i in nb["groups"].get("asset", []) if (CCY.get(ccy, ccy).split()[0].lower() in i["title"].lower() or ccy.lower() in i["title"].lower())] or nb["groups"].get("asset", [])
+            h = sum(1 for i in heads if HAWK.search(i["title"])) - sum(1 for i in heads if DOVE.search(i["title"]))
+            tone[ccy] = h
+        comb = float(np.clip(25 * (tone.get(base, 0) - tone.get(quote, 0)) + .3 * sc.get("asset", 0), -100, 100))
+        why["catalyst"].append(("neutral", f"Central-bank tone (hawkish minus dovish headlines): {base} {tone.get(base, 0):+d}, {quote} {tone.get(quote, 0):+d}. A more hawkish base currency supports {pair}."))
+        why["catalyst"].append(("neutral", f"Macro / central bank news mood: {news_label(sc.get('macro', 0))[0].lower()} ({sc.get('macro', 0):+.0f})."))
+    s3 = float(np.clip(50 + .5 * comb, 0, 100))
+    pol = [i for g_ in ("asset", "market", "macro") for i in nb["groups"].get(g_, []) if POLICY_RE.search(i["title"]) or EVENT_RE.search(i["title"])][:6]
+    return dict(sym=sym, market=market, name=sym, sector=market, industry="", V=None, G=None, Q=None, C=s3, s3=s3, s12=None, sL=None, st3=stance(s3), st12="No data", stL="No data",
+                why=why, why_h={"3 months": why["catalyst"]}, metrics={}, hist=None, hist_src=None, policy=pol, gaps=["company accounts do not exist for this asset class"], nb=nb, alt=True)
+
+
+def sector_outlook(df=None, demo=False):
+    """Sector table: news mood + policy headlines + valuation/growth medians, with an outlook for the next 1-3 months."""
+    df = df if df is not None else (demo_fund_df() if demo else fund_universe())
+    out = []
+    secs = [s for s, n in df["sector"].value_counts().items() if n >= 3 and s != "Unknown"]
+
+    def one(sec):
+        sub = df[df["sector"] == sec]
+        ind = sub["industry"].mode().iloc[0] if "industry" in sub and len(sub["industry"].dropna()) else ""
+        try:
+            items = [] if demo else _rss_cached(sector_query(sec, ind), 12)
+        except Exception:
+            items = []
+        if demo:
+            items = demo_news_bundle()["groups"]["sector"]
+        mood = _agg(items) if items else 0.0
+        pol = [i for i in items if POLICY_RE.search(i["title"])][:4]
+        pe = sub["pe"][sub["pe"] > 0].median() if "pe" in sub else np.nan
+        eg = sub["eps_g"].median() if "eps_g" in sub else np.nan
+        roe = sub["roe"].median() if "roe" in sub else np.nan
+        dv = sub["div"].median() if "div" in sub else np.nan
+        sc = _avg([(50 + .5 * mood, .55), (_lin(eg, -20, 15, 30, 85), .2), (_lin(pe, 4, 80, 18, 30), .15), (_lin(roe, 5, 25, 25, 85), .10)])
+        neg = sum(1 for i in pol if i["s"] < 0)
+        if sc is not None:
+            sc = float(np.clip(sc - min(10, 3 * neg), 0, 100))
+        reasons = [f"News mood over the last weeks is {news_label(mood)[0].lower()} ({mood:+.0f}) from {len(items)} headlines."]
+        if pol:
+            reasons.append(f"{len(pol)} policy / regulation headlines ({neg} negative).")
+        if not pd.isna(eg):
+            reasons.append(f"Median earnings growth of its stocks: {eg:+.0f}% year on year.")
+        if not pd.isna(pe):
+            reasons.append(f"Median P/E {pe:.1f}, median dividend yield {0 if pd.isna(dv) else dv:.1f}%.")
+        return dict(sector=sec, industry=ind, n=len(sub), score=sc, stance=stance(sc), mood=mood, pe=pe, eps_g=eg, roe=roe, div=dv, reasons=reasons, items=items[:5], policy=pol)
+
+    with _TPE(max_workers=4) as ex:
+        out = list(ex.map(one, secs))
+    return sorted(out, key=lambda x: -(x["score"] if x["score"] is not None else -1))
+
+
+def top_fundamental(df, n=15, min_mcap=0):
+    """Best-scoring stocks on valuation + growth + quality (no news), as a quick screen."""
+    rows = []
+    for sym in df.index:
+        try:
+            v = fundamental_view(sym, df)
+        except Exception:
+            continue
+        if v["s12"] is not None and (min_mcap <= 0 or (df.loc[sym].get("mcap") or 0) >= min_mcap):
+            rows.append(dict(sym=sym, name=v["name"], sector=v["sector"], s12=v["s12"], sL=v["sL"], V=v["V"], G=v["G"], Q=v["Q"],
+                             pe=v["metrics"].get("pe"), roe=v["metrics"].get("roe"), eps_g=v["metrics"].get("eps_g"), div=v["metrics"].get("div")))
+    return sorted(rows, key=lambda r: -r["s12"])[:n]
+
+
+# ---------- automatic horizon: the analysis decides how long the trade needs
+HZ_INTRA = [30, 60, 120, 240]          # minutes
+HZ_SWING_D = [2, 5, 10]                # trading days
+
+
+def hlabel(kind, hold_min, market):
+    if kind == "NextDay":
+        return "next session"
+    if kind == "Intraday":
+        return f"{hold_min:.0f} min" if hold_min < 60 else f"{hold_min / 60:g} h"
+    return f"{hold_min / SESSION_MIN[market]:g} days"
+
+
+def horizons_for(mode, market, has_intraday):
+    out = []
+    if mode in ("Auto", "Intraday"):
+        out += [("Intraday", m) for m in HZ_INTRA if m <= SESSION_MIN[market]] if has_intraday else [("NextDay", SESSION_MIN[market])]
+    if mode in ("Auto", "Swing"):
+        out += [("Swing", d * SESSION_MIN[market]) for d in HZ_SWING_D]
+    return out
+
+
+def best_opportunity(sym, market, results, mode="Auto", demo=False):
+    """Try every sensible horizon (30 min ... 10 days) and keep the one with the best risk-adjusted rank."""
+    has_i = any(r["kind"] == "Intraday" for r in results)
+    cands = []
+    for kind, hm in horizons_for(mode, market, has_i):
+        try:
+            o = build_opportunity(sym, market, results, "Swing" if kind == "NextDay" else kind, hm, demo, nextday=(kind == "NextDay"))
+        except Exception:
+            continue
+        o["fallback"] = kind == "NextDay"
+        o["kind"] = kind
+        o["hlabel"] = hlabel(kind, hm, market)
+        cands.append(o)
+    if not cands:
+        return None
+    best = max(cands, key=lambda o: (o["valid"], o["rank"] if o["side"] else -1, abs(o["final"])))
+    best["alts"] = [dict(label=o["hlabel"], kind=o["kind"], side=o["side"], rank=o["rank"], valid=o["valid"], final=o["final"], hold=o["hold_min"]) for o in cands]
+    return best
+
+
+def _fetch_style(mode):
+    return "Swing" if mode == "Swing" else "Intraday"
+
+
 # ---------- single symbol
-def analyse_symbol(market, sym, style, hold_min, name=None, news=True, demo=False):
+def analyse_symbol(market, sym, mode="Auto", name=None, news=True, demo=False):
     sym = sym.strip().upper()
-    out = dict(market=market, style=style, hold_min=hold_min, tick_info="", psess=[], notes=[])
+    style = _fetch_style(mode)
+    out = dict(market=market, mode=mode, tick_info="", psess=[], notes=[])
     tvf = None
     if market == "PSX" and not demo:
         try:
@@ -2253,7 +2739,7 @@ def analyse_symbol(market, sym, style, hold_min, name=None, news=True, demo=Fals
         results, why = o["results"], o["why"]
         out.update(tick_info=o["tick_info"], psess=o["psess"], notes=o["notes"])
         shown = sym
-        if not any(r["kind"] == "Intraday" for r in results) and not demo:      # PSX feeds empty: try Yahoo intraday history
+        if not any(r["kind"] == "Intraday" for r in results) and not demo:
             try:
                 y = yf_frames([sym + ".KA"], "Intraday")[sym + ".KA"]
                 y.pop("1D", None)
@@ -2274,27 +2760,25 @@ def analyse_symbol(market, sym, style, hold_min, name=None, news=True, demo=Fals
         if not results:
             raise ValueError("Not enough candles to analyse " + shown)
         out["tick_info"] = f"Data: {', '.join(f'{k} {len(v)} candles' for k, v in frames.items())}"
-    if style == "Swing" and not any(r["tf"] in ("1h", "1D") for r in results):
-        raise ValueError("No hourly or daily candles available for a swing analysis.")
-    fb = False
-    if style == "Intraday" and not any(r["kind"] == "Intraday" for r in results):
-        style, hold_min, fb = "Swing", SESSION_MIN[market], True     # market closed / feed empty: analyse previous days instead
-    opp = build_opportunity(shown, market, results, style, hold_min, demo, nextday=fb)
-    opp["fallback"] = fb
+    if not results:
+        raise ValueError("Not enough candles to analyse " + shown)
+    opp = best_opportunity(shown, market, results, mode, demo)
+    if not opp:
+        raise ValueError("Could not build a trade idea for " + shown)
     nb = None
     if news:
         nb = demo_news_bundle() if demo else get_news_bundle(market, shown, name)
         apply_news(opp, nb)
-    opp['live'] = QUOTES.get(shown) if market == 'PSX' else None
-    out.update(sym=shown, results=results, why=why, opp=opp, nw=nb, fallback=fb, errs=list(DATA_ERR))
+    opp["live"] = QUOTES.get(shown) if market == "PSX" else None
+    out.update(sym=shown, results=results, why=why, opp=opp, nw=nb, fallback=opp.get("fallback", False), errs=list(DATA_ERR))
     return out
 
 
 # ---------- ranked scan
-def scan_best(market, style, hold_min, top=10, demo=False, custom=None, min_turnover=0, all_psx=False, limit=0,
-              want_news=True, progress=None, workers=4):
-    """Scan a universe, build one trade idea per symbol sized to the holding time, rank them best-first."""
+def scan_best(market, mode="Auto", top=10, demo=False, custom=None, all_psx=False, limit=0, want_news=True, progress=None, workers=4):
+    """Scan a universe, find each symbol's best horizon automatically, rank all symbols best-first."""
     t0 = time.time()
+    style = _fetch_style(mode)
     uni = list(dict.fromkeys([s.strip().upper() for s in (custom or []) if s.strip()])) or default_universe(market, all_psx)
     if limit:
         uni = uni[:limit]
@@ -2308,7 +2792,7 @@ def scan_best(market, style, hold_min, top=10, demo=False, custom=None, min_turn
         except Exception:
             pass
         with _TPE(max_workers=workers) as ex:
-            for s, (fr, why) in zip(uni, ex.map(lambda s_: psx_frames(s_, style, demo, min_turnover), uni)):
+            for s, (fr, why) in zip(uni, ex.map(lambda s_: psx_frames(s_, style, demo, 0), uni)):
                 done += 1
                 if fr:
                     framesets[s] = fr
@@ -2331,60 +2815,63 @@ def scan_best(market, style, hold_min, top=10, demo=False, custom=None, min_turn
 
     def evaluate_one(s, fr):
         res, _ = analyse_frames(fr)
-        if style == "Intraday" and not any(r["kind"] == "Intraday" for r in res):
-            if not res:
-                return None
-            o = build_opportunity(s, market, res, "Swing", SESSION_MIN[market], demo, nextday=True)   # no live candles: plan from previous days
-            o["fallback"] = True
-            return o
-        return build_opportunity(s, market, res, style, hold_min, demo) if res else None
+        return best_opportunity(s, market, res, mode, demo) if res else None
 
     for k, (s, fr) in enumerate(framesets.items()):
         if progress:
             progress(k + 1, len(framesets), "Analysing")
         try:
             o = evaluate_one(s, fr)
-        except Exception as e:
+        except Exception:
             o, skipped["error"] = None, skipped.get("error", 0) + 1
         if o:
             opps.append(o)
         else:
             skipped["not enough candles"] = skipped.get("not enough candles", 0) + 1
-    if market == "PSX" and style == "Intraday":                       # stage 2: daily trend filter for the best candidates
+    if market == "PSX" and style == "Intraday":                       # stage 2: daily trend for candidates that came without daily candles
         cand = sorted([o for o in opps if o["side"] > 0], key=lambda o: -o["rank"])[:max(top * 3, 20)]
         for o in cand:
             if "1D" in framesets[o["sym"]]:
                 continue
             dly = load_demo(o["sym"])[0] if demo else load_daily(o["sym"])
             if dly is not None and len(dly) > 55:
-                fr = dict(framesets[o["sym"]], **{"1D": dly})
                 try:
-                    new = evaluate_one(o["sym"], fr)
+                    new = evaluate_one(o["sym"], dict(framesets[o["sym"]], **{"1D": dly}))
                     if new:
                         opps = [new if x is o else x for x in opps]
                 except Exception:
                     pass
     ok = lambda o: o["valid"] and (o["side"] > 0 or market not in LONG_ONLY)
     ranked = sorted([o for o in opps if ok(o)], key=lambda o: -o["rank"])
-    if want_news:                                                     # news can move rank, so re-sort the leaders
+    if want_news:
         lead = ranked[:max(top, 8)]
         with _TPE(max_workers=3) as ex:
             bundles = list(ex.map(lambda o: demo_news_bundle() if demo else get_news_bundle(market, o["sym"]), lead))
         for o, nb in zip(lead, bundles):
             apply_news(o, nb)
         ranked.sort(key=lambda o: -o["rank"])
+    if market == "PSX" and want_news and not demo:                  # fundamentals nudge the rank (max +4 / -5): cheap, one cached snapshot
+        try:
+            fdf = fund_universe()
+            for o in ranked:
+                v = fundamental_view(o["sym"], fdf)
+                o["fund"] = v
+                if v["s12"] is not None:
+                    o["rank"] = float(np.clip(o["rank"] + np.clip((v["s12"] - 50) / 50 * 5, -5, 4), 0, 100))
+                    o["grade"] = grade_of(o["rank"])
+            ranked.sort(key=lambda o: -o["rank"])
+        except Exception as e:
+            _err(f"fundamentals: {str(e)[:70]}")
     ranked = ranked[:top]
     top_ids = {id(o) for o in ranked}
     rest = [o for o in opps if id(o) not in top_ids]
     watch = sorted([o for o in rest if o["final"] >= 20 or (market not in LONG_ONLY and o["final"] <= -20)], key=lambda o: -abs(o["final"]))[:8]
     avoid = sorted([o for o in opps if market in LONG_ONLY and o["side"] < 0], key=lambda o: o["final"])[:6]
     fb = sum(1 for o in opps if o.get("fallback"))
-    ctx = None
-    if want_news:
-        ctx = demo_news_bundle() if demo else get_news_bundle(market, "", None, asset=False)
+    ctx = (demo_news_bundle() if demo else get_news_bundle(market, "", None, asset=False)) if want_news else None
     last_ts = max((o["last_ts"] for o in opps), default=None)
-    return dict(market=market, style=style, hold_min=hold_min, ranked=ranked, watch=watch, avoid=avoid, uni=uni, n=len(opps),
-                skipped=skipped, ctx=ctx, last_ts=last_ts, fallback_n=fb, feed_err=(TICK_ERR.get('tv') or TICK_ERR.get('first') or TICK_ERR.get('portal')), secs=time.time() - t0, demo=demo)
+    return dict(market=market, mode=mode, ranked=ranked, watch=watch, avoid=avoid, uni=uni, n=len(opps), skipped=skipped, ctx=ctx, last_ts=last_ts,
+                fallback_n=fb, feed_err=(TICK_ERR.get("tv") or TICK_ERR.get("first") or TICK_ERR.get("portal")), secs=time.time() - t0, demo=demo)
 
 
 # ------------------------------------------------------------------ main
