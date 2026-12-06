@@ -5,3 +5,4 @@ matplotlib
 rich
 yfinance>=0.2.54
 websockets>=12
+lxml
