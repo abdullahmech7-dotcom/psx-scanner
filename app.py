@@ -123,7 +123,7 @@ def render_news(nb, assets=True):
     st.caption("Mood is keyword-based. Read the headlines yourself, especially for intraday trades.")
 
 
-def show_prediction(sym, results, key, hold=None, default_tf=None):
+def show_prediction(sym, results, key, hold=None, default_tf=None, plan=None):
     """Predicted candles for the holding horizon, on any timeframe (intraday candles are simulated from daily data if needed)."""
     hold = hold or 240
     if not hasattr(ps, "forecast_candles"):
@@ -135,30 +135,34 @@ def show_prediction(sym, results, key, hold=None, default_tf=None):
     sims = [f"{lab} (simulated from daily)" for lab in ("5m", "15m", "30m", "1h")] if "1D" in avail and not any(t in avail for t in ("5m", "15m")) else []
     pick = st.selectbox("Candle timeframe to predict", opts + sims, index=(opts + sims).index(default_tf) if default_tf in (opts + sims) else 0, key=f"fcsel_{key}")
     try:
-        _predict(sym, avail, pick, hold)
+        _predict(sym, avail, pick, hold, plan)
     except Exception as e:
         st.warning(f"Prediction could not be drawn for this symbol: {e}")
 
 
-def _predict(sym, avail, pick, hold):
+def _predict(sym, avail, pick, hold, plan=None):
     if pick in avail:
         r = avail[pick]
-        fc = ps.forecast_candles(r["d"], pick, hold, market, score=r["score"])
+        fc = ps.forecast_candles(r["d"], pick, hold, market, score=r["score"], plan=plan)
         hist = r["d"]
     else:
         lab = pick.split(" ")[0]
         step = {"5m": 5, "15m": 15, "30m": 30, "1h": 60}[lab]
         r = avail["1D"]
-        fc = ps.forecast_candles(r["d"], "1D", hold, market, sim_step=step, score=r["score"])
+        fc = ps.forecast_candles(r["d"], "1D", hold, market, sim_step=step, score=r["score"], plan=plan)
         hist = r["d"]
     if not fc:
         st.info("Not enough history to simulate this timeframe.")
         return
-    fig = ps.draw_forecast(sym, hist, fc, r["dec"])
+    fig = ps.draw_forecast(sym, hist, fc, r["dec"], plan=plan)
     st.pyplot(fig)
     plt.close(fig)
     st.caption(f"Next {fc['bars']} x {fc['label']} candles ({ps.fmt_dur(hold, market)}): chance up {fc['pu']:.0f}%, median move {fc['med']:+.2f}%, "
                f"likely range (50%) {ps.fp(fc['lo'], r['dec'])} to {ps.fp(fc['hi'], r['dec'])}, wide range (80%) {ps.fp(fc['lo90'], r['dec'])} to {ps.fp(fc['hi90'], r['dec'])}.")
+    pp = fc.get("plan_prob")
+    if pp:
+        st.info(f"🎯 Same simulation, applied to the trade plan drawn on the chart: **{pp['p_t1'] * 100:.0f}%** of simulated paths reach Target 1 before the stop, "
+                f"**{pp['p_t2'] * 100:.0f}%** reach Target 2, **{pp['p_sl'] * 100:.0f}%** hit the stop first, {pp['p_none'] * 100:.0f}% do neither within this horizon.")
     ml = fc.get("ml")
     if ml:
         verdict = ("no reliable edge: direction probability kept near 50%" if fc["skill"] < 0.2 else
@@ -222,12 +226,14 @@ def render_hero(o, name="", chg=""):
     p, side = o["plan"], o["side"]
     dname = ps.dir_name(o["market"], side)
     kind = "buy" if side > 0 and o["valid"] else "sell" if side < 0 else "wait"
-    wc = f"{o['bt']['pw'] * 100:.0f}% (n={o['bt']['n']})" if o.get("bt") else "-"
+    sm = o.get("sim")
+    wc = (f"{sm['blend'] * 100:.0f}% (history {o['bt']['pw'] * 100:.0f}%, simulation {sm['p_t1'] * 100:.0f}%)" if sm and o.get("bt")
+          else f"{o['bt']['pw'] * 100:.0f}% (n={o['bt']['n']})" if o.get("bt") else "-")
     left = (f'<div class="sym">{esc(o["sym"])} <span style="font-size:1rem;opacity:.7">{esc(name)}</span></div>'
             f'<div class="px">{ps.fp(o["px"], o["dec"])} {cur if o["market"] == "PSX" else ""} {esc(chg)}</div>'
             f'<div style="margin-top:8px">{badge(dname, kind)}{badge("Grade " + o["grade"], "info")}{badge("Best horizon: " + o["hlabel"], "info")}'
             f'{badge("Chart " + o["tf"], "na")}</div>')
-    right = f'<div class="score">{o["rank"]:.0f}<span style="font-size:1rem;opacity:.6">/100</span></div><div class="sub">rank score</div><div class="sub">win chance {wc}</div>'
+    right = f'<div class="score">{o["rank"]:.0f}<span style="font-size:1rem;opacity:.6">/100</span></div><div class="sub">rank score</div><div class="sub">chance to reach T1 before stop: {wc}</div>'
     st.markdown(f'<div class="hero"><div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap"><div>{left}</div><div>{right}</div></div></div>',
                 unsafe_allow_html=True)
 
@@ -253,6 +259,14 @@ def render_idea(o, key="x", chart=True, name="", chg=""):
     cols[3].markdown(tile("Time-stop", o["hlabel"], "exit if T1 not hit"), unsafe_allow_html=True)
     if o.get("note"):
         st.caption(o["note"])
+    sm = o.get("sim")
+    if sm:
+        kind = {"agree": ("pos", "✅ Technical signal and statistical forecast AGREE"), "mixed": ("neu", "➖ Forecast is neutral on this trade"),
+                "disagree": ("neg", "⚠ Technical signal and statistical forecast DISAGREE")}[o.get("agree", "mixed")]
+        st.markdown(f'<div class="card">{badge(kind[1], kind[0])}<br><span class="fh">Same horizon, same plan: simulated chance the price ends higher '
+                    f'<b>{sm["pu"]:.0f}%</b> · reaches T1 before stop <b>{sm["p_t1"] * 100:.0f}%</b> · reaches T2 <b>{sm["p_t2"] * 100:.0f}%</b> · '
+                    f'stop first <b>{sm["p_sl"] * 100:.0f}%</b>. The forecast moves direction only when it has proven skill on this stock; otherwise it stays near 50%, '
+                    f'so a BUY with a weak forecast means: the pattern is positive but the edge is small.</span></div>', unsafe_allow_html=True)
     if amount:
         rp = 100 * p["risk"] / p["entry"]
         g1, g2 = 100 * abs(p["t1"] - p["entry"]) / p["entry"], 100 * abs(p["t2"] - p["entry"]) / p["entry"]
@@ -283,12 +297,71 @@ def render_idea(o, key="x", chart=True, name="", chg=""):
         show_fig(o["sym"], o["chart_r"])
 
 
+def _style_ax(ax, title):
+    ax.set_facecolor("#0e1117")
+    ax.set_title(title, fontsize=9, color="#9ca3af", loc="left")
+    ax.tick_params(colors="#9ca3af", labelsize=7)
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+
+
+def mini_bar(title, labels, values, colors=None, ref=None, ref_label="", fmt="{:.0f}"):
+    fig, ax = plt.subplots(figsize=(3.3, 2.2), facecolor="#0e1117")
+    vals = [0 if v is None or pd.isna(v) else float(v) for v in values]
+    ax.bar([str(x) for x in labels], vals, color=colors or ["#6366f1"] * len(vals), width=.65)
+    if ref is not None and not pd.isna(ref):
+        ax.axhline(ref, color="#eab308", ls="--", lw=1)
+        ax.text(len(vals) - .5, ref, ref_label, color="#eab308", fontsize=7, va="bottom", ha="right")
+    for i, v in enumerate(vals):
+        ax.text(i, v, fmt.format(v), ha="center", va="bottom" if v >= 0 else "top", fontsize=7, color="#e5e7eb")
+    _style_ax(ax, title)
+    fig.tight_layout()
+    return fig
+
+
+def fan_chart(ol):
+    fig, ax = plt.subplots(figsize=(7, 2.8), facecolor="#0e1117")
+    rows = ol["rows"]
+    for i, r in enumerate(rows):
+        col = "#22c55e" if r["ret"] >= 0 else "#ef4444"
+        ax.vlines(i, r["bear"], r["bull"], color=col, lw=10, alpha=.30)
+        ax.plot(i, r["price"], "o", color=col, ms=9)
+        ax.text(i, r["bull"], f"{r['bull']:.0f}", ha="center", va="bottom", fontsize=7, color="#9ca3af")
+        ax.text(i, r["bear"], f"{r['bear']:.0f}", ha="center", va="top", fontsize=7, color="#9ca3af")
+        ax.text(i + .08, r["price"], f"{r['price']:.0f}\n{r['ret']:+.0f}%", fontsize=8, color=col, va="center")
+    ax.axhline(ol["price"], color="#60a5fa", ls="--", lw=1)
+    ax.text(-.4, ol["price"], f"now {ol['price']:.0f}", color="#60a5fa", fontsize=8, va="bottom")
+    ax.set_xticks(range(len(rows)))
+    ax.set_xticklabels([r["label"] for r in rows], color="#cbd5e1", fontsize=8)
+    ax.set_xlim(-.5, len(rows) - .3)
+    _style_ax(ax, "Fundamental scenarios: dot = most likely price, bar = bear to bull range (80%)")
+    fig.tight_layout()
+    return fig
+
+
 def render_fund(v, key="f"):
     if not v:
         st.info("Fundamental data is not available right now.")
         return
     if v.get("alt"):
         st.info("Crypto and forex have no company accounts, so this view is built only from news, central-bank tone and macro mood (limited, treat it as context).")
+    # ---- 1) what could the price do?
+    ol = v.get("outlook")
+    if ol:
+        st.markdown("#### 🎯 Expected price from fundamentals")
+        cols = st.columns(len(ol["rows"]))
+        for col, r in zip(cols, ol["rows"]):
+            cls = "g" if r["ret"] >= 0 else "r"
+            col.markdown(tile(r["label"], f"{r['price']:,.2f}", f"{r['ret']:+.1f}% · chance of gain {r['chance']:.0f}%", cls), unsafe_allow_html=True)
+        if len(ol["rows"]) > 1:
+            fig = fan_chart(ol)
+            st.pyplot(fig)
+            plt.close(fig)
+        st.dataframe(pd.DataFrame([{"Horizon": r["label"], "Most likely price": round(r["price"], 2), "Change": f"{r['ret']:+.1f}%", "Chance price is higher": f"{r['chance']:.0f}%",
+                                    "Bear case (10%)": round(r["bear"], 2), "Bull case (90%)": round(r["bull"], 2), "Confidence": r["conf"]} for r in ol["rows"]]), hide_index=True)
+        st.caption(f"Built from: {ol['basis']}; spread from this stock's own volatility ({ol['sigma'] * 100:.0f}% a year). Values are nominal and deliberately cautious "
+                   "(fundamentals predict weakly, so the estimate is shrunk toward zero). These are scenarios, not promises.")
+    # ---- 2) scores + stance
     cols = st.columns(3)
     for col, (lab, k) in zip(cols, (("Next ~3 months", "3"), ("6 to 12 months", "12"), ("2 to 5 years", "L"))):
         sc, stn = v.get("s" + k), v.get("st" + k, "No data")
@@ -298,39 +371,76 @@ def render_fund(v, key="f"):
         st.error(f"🚫 Avoid for the next ~3 months: {v.get('sector') or ''} looks unfavourable right now (see the reasons below).")
     elif v["st3"] == "Positive":
         st.success("✅ Fundamentals and news support this for the next ~3 months.")
+    # ---- 3) five-year mini charts
+    hs, m = v.get("hist"), v.get("metrics") or {}
+    st.markdown("#### 📊 Five-year picture")
+    c = st.columns(4)
+    tb = hs["table"] if hs else None
+    with c[0]:
+        k_ = "eps" if tb is not None and "eps" in tb and tb["eps"].notna().any() else "profit" if tb is not None and "profit" in tb else None
+        if k_:
+            s_ = tb[k_].dropna().tail(6)
+            fig = mini_bar("EPS by year" if k_ == "eps" else "Net profit by year", s_.index.astype(int), s_.values, ["#22c55e" if x >= 0 else "#ef4444" for x in s_.values],
+                           fmt="{:.1f}" if k_ == "eps" else "{:.2e}")
+            st.pyplot(fig); plt.close(fig)
+        else:
+            st.caption("Yearly profit history is not available from the data sources for this stock.")
+    with c[1]:
+        if tb is not None and "pe_approx" in tb and tb["pe_approx"].notna().any():
+            s_ = tb["pe_approx"].dropna().tail(6)
+            fig = mini_bar("P/E at year end (approx)", s_.index.astype(int), s_.values, ref=v.get("pe_med"), ref_label="sector median", fmt="{:.1f}")
+        elif m.get("pe") is not None and not pd.isna(m.get("pe")):
+            fig = mini_bar("P/E now vs sector", ["This stock", "Sector median"], [m["pe"], v.get("pe_med") or 0], ["#6366f1", "#64748b"], fmt="{:.1f}")
+        else:
+            fig = None
+            st.caption("P/E is not available.")
+        if fig:
+            st.pyplot(fig); plt.close(fig)
+    with c[2]:
+        yr = v.get("yr_ret")
+        if yr:
+            fig = mini_bar("Price return by year %", list(yr), list(yr.values()), ["#22c55e" if x >= 0 else "#ef4444" for x in yr.values()])
+            st.pyplot(fig); plt.close(fig)
+        else:
+            st.caption("Price history not available.")
+    with c[3]:
+        comp = [("Value", v.get("V")), ("Growth", v.get("G")), ("Quality", v.get("Q")), ("News", v.get("C"))]
+        comp = [(a_, b_) for a_, b_ in comp if b_ is not None]
+        if comp:
+            fig = mini_bar("Score breakdown (0-100)", [a_ for a_, _ in comp], [b_ for _, b_ in comp],
+                           ["#22c55e" if b_ >= 60 else "#eab308" if b_ >= 45 else "#ef4444" for _, b_ in comp], ref=50, ref_label="neutral")
+            st.pyplot(fig); plt.close(fig)
+    if v.get("monthly") is not None and len(v["monthly"]) > 6:
+        st.line_chart(pd.Series(v["monthly"], name="Monthly close (5 years)"), height=150)
+    if hs:
+        with st.expander(f"Yearly numbers ({v.get('hist_src')})"):
+            t_ = hs["table"].copy()
+            t_.index = t_.index.astype(int)
+            st.dataframe(t_.round(2))
+            if hs.get("cagr") is not None:
+                st.caption(f"Earnings growth per year over the period: {hs['cagr']:+.1f}%")
+    elif v.get("hist_src"):
+        st.caption(f"Multi-year profit history: {v['hist_src']}")
+    # ---- 4) reasons
     for title, reasons in v.get("why_h", {}).items():
         if reasons:
             with st.expander(f"Why: {title}", expanded=(title == "3 months")):
                 for tone, text in reasons:
                     st.write(f"{ps._icon(tone)} {md(text)}")
-    m = v.get("metrics") or {}
     if m:
         fm = lambda x, f: "-" if x is None or pd.isna(x) else f.format(x)
         rows = [("Price", fm(m.get("close"), "{:,.2f}")), ("Market cap (PKR bn)", fm(None if m.get("mcap") is None else m["mcap"] / 1e9, "{:,.1f}")),
                 ("P/E", fm(m.get("pe"), "{:.1f}")), ("EPS", fm(m.get("eps"), "{:.2f}")), ("EPS growth yoy", fm(m.get("eps_g"), "{:+.0f}%")),
                 ("Sales growth yoy", fm(m.get("rev_g"), "{:+.0f}%")), ("Dividend yield", fm(m.get("div"), "{:.1f}%")), ("Price/Book", fm(m.get("pb"), "{:.2f}")),
                 ("Debt/Equity", fm(m.get("de"), "{:.2f}")), ("Return on equity", fm(m.get("roe"), "{:.1f}%")), ("Net margin", fm(m.get("nm"), "{:.1f}%"))]
-        st.markdown(f"**{esc(v.get('name', ''))}**  ·  sector: {esc(v.get('sector', ''))}  ·  {esc(v.get('industry', ''))}")
-        st.dataframe(pd.DataFrame(rows, columns=["Metric", "Value"]), hide_index=True)
-    hs = v.get("hist")
-    if hs:
-        st.markdown(f"#### Multi-year history ({v.get('hist_src')})")
-        tb = hs["table"].copy()
-        tb.index = tb.index.astype(int)
-        st.dataframe(tb.round(2))
-        cols_ = [c for c in ("eps", "profit") if c in tb.columns]
-        if cols_:
-            st.bar_chart(tb[[cols_[0]]])
-        if hs.get("cagr") is not None:
-            st.caption(f"Earnings growth per year over the period: {hs['cagr']:+.1f}%")
-    elif v.get("hist_src"):
-        st.caption(f"Multi-year profit history: {v['hist_src']}")
+        with st.expander(f"Key numbers: {v.get('name', '')} · {v.get('sector', '')}"):
+            st.dataframe(pd.DataFrame(rows, columns=["Metric", "Value"]), hide_index=True)
     if v.get("policy"):
         st.markdown("#### Policy / regulation headlines")
         headlines(v["policy"], 6)
     if v.get("gaps"):
         st.caption("Missing data (scores use what is available): " + ", ".join(v["gaps"]))
-    st.caption("Fundamental scores compare the stock with its own sector peers and its own history. They describe business conditions and news, not a price promise. "
+    st.caption("Fundamental scores compare the stock with its sector peers and its own history. Scenarios describe business conditions and news, not a price promise. "
                "Not financial advice.")
 
 
@@ -366,7 +476,8 @@ def render_single(out):
         hz = st.selectbox("Prediction horizon (default = best holding time)", labs, index=labs.index(o["hlabel"]) if o["hlabel"] in labs else 0, key="hz_single")
         hold = next(a["hold"] for a in alts if a["label"] == hz)
         dflt = o["tf"] if o["tf"] in [r["tf"] for r in res] and hold <= 360 else None
-        show_prediction(sym, res, "single", hold=hold, default_tf=dflt)
+        pl = dict(entry=o["plan"]["entry"], sl=o["plan"]["sl"], t1=o["plan"]["t1"], t2=o["plan"]["t2"], side=o["side"], tm=o["plan"]["tm"]) if o.get("plan") and o["side"] else None
+        show_prediction(sym, res, "single", hold=hold, default_tf=dflt, plan=pl)
     with tf_:
         if out.get("fund_err"):
             st.warning("Fundamental data could not be loaded: " + out["fund_err"])
@@ -440,7 +551,8 @@ def render_scan(R):
                     render_idea(o, f"rk{i}", chart=(i <= 3))
                     if i <= 3:
                         st.markdown("**🔮 Predicted candles for its best holding time**")
-                        show_prediction(o["sym"], o["results"], f"rk{i}", hold=o["hold_min"], default_tf=o["tf"] if o["tf"] != "1D" and o["hold_min"] <= 360 else None)
+                        pl = dict(entry=o["plan"]["entry"], sl=o["plan"]["sl"], t1=o["plan"]["t1"], t2=o["plan"]["t2"], side=o["side"], tm=o["plan"]["tm"])
+                        show_prediction(o["sym"], o["results"], f"rk{i}", hold=o["hold_min"], default_tf=o["tf"] if o["tf"] != "1D" and o["hold_min"] <= 360 else None, plan=pl)
                     elif st.checkbox("Show chart", key=f"chart{i}"):
                         show_fig(o["sym"], o["chart_r"])
             csv = pd.DataFrame([dict(rank=i, symbol=o["sym"], direction=ps.dir_name(o["market"], o["side"]), grade=o["grade"], score=round(o["rank"]), price=o["px"],
