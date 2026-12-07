@@ -1858,7 +1858,7 @@ def ml_direction(d, H, step, max_rows=6000):
     return dict(p_raw=p_raw, auc=auc, acc=acc, base=maj, n_oos=int(len(oy)))
 
 
-def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_paths=400):
+def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_paths=400, plan=None):
     """Predict the next candles for the holding horizon.
     1) VOLATILITY: today's EWMA volatility of THIS symbol (recent days count most) sets how far price can move.
     2) SHAPE: filtered historical simulation: past standardised moves (look-alike situations + block bootstrap), so tails and bursts are realistic.
@@ -1935,6 +1935,16 @@ def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_pat
     price = last * np.exp(P)
     q = {k: np.quantile(price, v, axis=0) for k, v in (("q10", .10), ("q25", .25), ("q50", .50), ("q75", .75), ("q90", .90))}
     fin = price[:, -1]
+    pp = None
+    if plan:                                                       # same paths: which comes first, target or stop?
+        sd = plan["side"]
+        first = lambda m_: np.where(m_.any(1), m_.argmax(1), np.inf)
+        if sd > 0:
+            f1, f2, fs = first(price >= plan["t1"]), first(price >= plan["t2"]), first(price <= plan["sl"])
+        else:
+            f1, f2, fs = first(price <= plan["t1"]), first(price <= plan["t2"]), first(price >= plan["sl"])
+        p1, p2, ps_ = float(((f1 < fs) & np.isfinite(f1)).mean()), float(((f2 < fs) & np.isfinite(f2)).mean()), float(((fs < f1) & np.isfinite(fs)).mean())
+        pp = dict(p_t1=p1, p_t2=p2, p_sl=ps_, p_none=max(0.0, 1 - p1 - ps_), exp=float(plan.get("tm", 1.5) * p1 - ps_))
     # ---- one realistic (jagged) scenario: close to the median outcome, typical roughness
     dist = np.abs(np.log(fin / q["q50"][-1]))
     cand = np.argsort(dist)[:30]
@@ -1948,7 +1958,7 @@ def forecast_candles(d, tf, horizon_min, market, sim_step=None, score=0.0, n_pat
                              low=np.minimum(opn, tp) - np.abs(rng.normal(0, wk, bars)), close=tp), index=fidx)
     return dict(tf=tf, label=_step_label(step), step=step, bars=bars, scaled=scaled, ohlc=ohlc, last=last, n_analogs=n_an, history=n,
                 pu=float((fin > last).mean() * 100), med=float(100 * (q["q50"][-1] / last - 1)), lo=float(q["q25"][-1]), hi=float(q["q75"][-1]),
-                lo90=float(q["q10"][-1]), hi90=float(q["q90"][-1]), ml=ml, skill=skill, p_fin=p_fin, sigma=sig, **q)
+                lo90=float(q["q10"][-1]), hi90=float(q["q90"][-1]), ml=ml, skill=skill, p_fin=p_fin, sigma=sig, plan_prob=pp, **q)
 
 
 def forecast_proof(d, tf, horizon_min, market, n_tests=60):
@@ -1983,7 +1993,7 @@ def forecast_proof(d, tf, horizon_min, market, n_tests=60):
                 se50=float(np.sqrt(.25 / k)), se80=float(np.sqrt(.16 / k)), se_dir=float(np.sqrt(.25 / k)))
 
 
-def draw_forecast(sym, hist, fc, dec=2, fig_only=True):
+def draw_forecast(sym, hist, fc, dec=2, fig_only=True, plan=None):
     """Last candles + predicted candles with 50% and 80% probability bands."""
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
@@ -2015,6 +2025,10 @@ def draw_forecast(sym, hist, fc, dec=2, fig_only=True):
         ax.plot([x, x], [rw.low, rw.high], color=col, lw=1, alpha=.7)
         ax.add_patch(Rectangle((x - .3, min(rw.open, rw.close)), .6, max(abs(rw.close - rw.open), 1e-12), facecolor=col, edgecolor="#e5e7eb", alpha=.55, ls="--", lw=.6))
     ax.plot(np.r_[m - 1, xs], np.r_[fc["last"], fc["q50"]], color="#e5e7eb", lw=1.4, label="median path")
+    if plan:
+        for nm_, v_, col_ in (("Entry", plan["entry"], "#60a5fa"), ("Stop", plan["sl"], "#ef4444"), ("T1", plan["t1"], "#22c55e"), ("T2", plan["t2"], "#16a34a")):
+            ax.axhline(v_, color=col_, lw=1, ls="-.", alpha=.9)
+            ax.text(m + len(o) - .5, v_, f" {nm_} {v_:.{dec}f}", color=col_, fontsize=8, va="bottom", ha="right")
     ax.axvline(m - .5, color="#64748b", ls=":", lw=1)
     ax.text(m + len(o) / 2, ax.get_ylim()[1], "PREDICTED: one typical scenario + probability bands", color="#c4b5fd", ha="center", va="top", fontsize=9, fontweight="bold")
     step_x = max(1, len(o) // 2)
@@ -2354,7 +2368,8 @@ def parse_fin_tables(tables):
             continue
         for _, row in t.iterrows():
             lab = str(row[first]).lower()
-            key = ("eps" if re.search(r"\beps\b|earnings? per share", lab) else "profit" if re.search(r"profit after|net profit|net income|profit for the", lab)
+            key = ("pe" if re.search(r"p/e|pe ratio|price.?to.?earn", lab) else "npm" if re.search(r"net profit margin|net margin", lab)
+                   else "gpm" if re.search(r"gross profit margin|gross margin", lab) else "eps" if re.search(r"\beps\b|earnings? per share", lab) and "growth" not in lab else "profit" if re.search(r"profit after|net profit|net income|profit for the", lab)
                    else "revenue" if re.search(r"\bsales\b|revenue|turnover", lab) else None)
             if key and key not in out:
                 out[key] = {yrs[c]: _numtxt(row[c]) for c in yrs}
@@ -2474,6 +2489,7 @@ def fundamental_view(sym, df, hist=None, nb=None, daily=None):
     row = df.loc[sym] if df is not None and sym in df.index else None
     gaps, V = [], None
     G = Q = C = None
+    pe_med = eg_med = None
     metrics, sector, industry, name = {}, "Unknown", "", sym
     hs = hist_stats(hist, daily)
     if row is not None:
@@ -2481,6 +2497,10 @@ def fundamental_view(sym, df, hist=None, nb=None, daily=None):
         sector, industry, name = g("sector") or "Unknown", g("industry") or "", g("name") or sym
         peers = df[df["sector"] == sector] if sector != "Unknown" else df
         fin = bool(re.search(r"financ|bank|insur", str(sector), re.I))
+        if "pe" in peers and (peers["pe"] > 0).any():
+            pe_med = float(peers["pe"][peers["pe"] > 0].median())
+        if "eps_g" in peers and peers["eps_g"].notna().any():
+            eg_med = float(peers["eps_g"].median())
         metrics = {k: g(k) for k in ("close", "mcap", "pe", "eps", "eps_g", "rev_g", "div", "pb", "de", "roe", "roa", "nm", "gm", "om")}
         # -- valuation
         pe, parts = g("pe"), []
@@ -2561,9 +2581,80 @@ def fundamental_view(sym, df, hist=None, nb=None, daily=None):
     s3 = _avg([(C, .5), (G, .3), (V, .2)])
     s12 = _avg([(V, .35), (G, .35), (Q, .15), (C, .15)])
     sL = _avg([(Q, .4), (G, .3), (V, .3)])
-    return dict(sym=sym, name=name, sector=sector, industry=industry, V=V, G=G, Q=Q, C=C, s3=s3, s12=s12, sL=sL,
+    return dict(sym=sym, name=name, sector=sector, industry=industry, V=V, G=G, Q=Q, C=C, s3=s3, s12=s12, sL=sL, pe_med=pe_med, eps_g_med=eg_med,
                 st3=stance(s3), st12=stance(s12), stL=stance(sL), why=why, metrics=metrics, hist=hs, hist_src=None, policy=pol[:6], gaps=gaps,
                 why_h={"3 months": why["catalyst"] + why["growth"][:2], "6 to 12 months": why["valuation"] + why["growth"], "2 to 5 years": why["quality"] + why["growth"][2:] + why["valuation"][:1]})
+
+
+def year_returns(daily, n=6):
+    """Calendar-year price returns (last n years) from daily candles, always available when prices exist."""
+    if daily is None or len(daily) < 60:
+        return None
+    c = daily.close
+    last = c.groupby(c.index.year).last()
+    ret = (last / last.shift(1) - 1) * 100
+    ret = ret.dropna().tail(n)
+    return {int(k): float(v) for k, v in ret.items()}
+
+
+def monthly_closes(daily, years=5):
+    if daily is None or len(daily) < 60:
+        return None
+    c = daily.close.iloc[-int(years * 250):]
+    return c.groupby([c.index.year, c.index.month]).last().values.astype(float)
+
+
+def fundamental_outlook(v, daily=None):
+    """Scenario price outlook from fundamentals for ~3 months, 1 year, 2 years, 5 years.
+    Median drift = earnings growth x partial re-rating of P/E toward its sector median + dividends (shrunk, because fundamentals predict weakly),
+    plus a small news/catalyst tilt for the nearest horizon. Spread = the stock's own volatility. Nominal PKR terms."""
+    from statistics import NormalDist
+    m = v.get("metrics") or {}
+    px = m.get("close")
+    if (px is None or pd.isna(px)) and daily is not None and len(daily):
+        px = float(daily.close.iloc[-1])
+    if px is None or pd.isna(px):
+        return None
+    sig = 0.35
+    if daily is not None and len(daily) > 120:
+        r = np.diff(np.log(daily.close.values[-500:].astype(float)))
+        sig = float(np.clip(np.nanstd(r) * np.sqrt(245), 0.15, 0.70))
+    pe, eps, dv = m.get("pe"), m.get("eps"), (m.get("div") if m.get("div") is not None and not pd.isna(m.get("div")) else 0.0)
+    pe_med = v.get("pe_med")
+    gi = []
+    eg = m.get("eps_g")
+    if eg is not None and not pd.isna(eg):
+        gi.append((float(np.clip(eg, -40, 60)), .4))
+    cg = (v.get("hist") or {}).get("cagr")
+    if cg is not None:
+        gi.append((float(np.clip(cg, -20, 40)), .4))
+    sg = v.get("eps_g_med")
+    if sg is not None and not pd.isna(sg):
+        gi.append((float(np.clip(sg, -20, 40)), .2))
+    g_short = sum(g * w for g, w in gi) / sum(w for _, w in gi) if gi else None
+    earn_ok = pe is not None and not pd.isna(pe) and pe > 0 and g_short is not None
+    rows, nd = [], NormalDist()
+    spec = ((0.25, "3 months", 1.0, .15, .7), (1, "1 year", .8, .40, .6), (2, "2 years", .5, .60, .55), (5, "5 years", .25, .85, .5))
+    if v.get("alt"):
+        spec = spec[:1]
+    for T, lab, wg, k, shrink in spec:
+        if earn_ok:
+            g = (wg * g_short + (1 - wg) * 11.0) / 100.0
+            pe_f = float(np.clip(pe + k * (pe_med - pe) if pe_med and pe_med > 0 else pe, .5 * pe, 2 * pe))
+            mu = (T * np.log(1 + g) + np.log(pe_f / pe) + dv / 100.0 * T) * shrink
+            conf = "medium" if len(gi) >= 2 else "low"
+        else:
+            sc = v.get("s3" if T <= .25 else "s12" if T <= 1 else "sL")
+            mu = (0.06 + ((sc - 50) / 50 * 0.10 if sc is not None else 0.0)) * T * (0.0 if v.get("alt") else 1.0) + ((sc - 50) / 50 * 0.04 if v.get("alt") and sc is not None else 0.0)
+            conf = "low"
+        C = v.get("C")
+        if C is not None and not v.get("alt"):
+            mu += (C - 50) / 50 * 0.04 * (1.0 if T <= .25 else .5 if T <= 1 else 0.0)
+        sdT = sig * np.sqrt(T) * (0.85 if T >= 5 else 1.0)
+        rows.append(dict(label=lab, years=T, price=px * float(np.exp(mu)), ret=100 * (float(np.exp(mu)) - 1), chance=float(nd.cdf(mu / sdT)) * 100,
+                         bear=px * float(np.exp(mu - 1.2816 * sdT)), bull=px * float(np.exp(mu + 1.2816 * sdT)), conf=conf))
+    basis = ("earnings growth, P/E re-rating toward the sector median, dividends" if earn_ok else "fundamental score only (earnings data missing)")
+    return dict(price=px, sigma=sig, rows=rows, basis=basis, g_short=g_short, pe_med=pe_med)
 
 
 def fund_snapshot(market, sym, name=None, demo=False, daily=None):
@@ -2581,11 +2672,19 @@ def fund_snapshot(market, sym, name=None, demo=False, daily=None):
             yrs = list(range(2021, 2026)); rng = np.random.default_rng(3)
             hist = pd.DataFrame(dict(eps=np.cumsum(rng.uniform(-1, 6, 5)) + 5, profit=rng.uniform(1e9, 9e9, 5), revenue=rng.uniform(1e10, 9e10, 5)), index=yrs)
         nb = demo_news_bundle() if demo else get_news_bundle("PSX", sym, name, sector_q=sector_query(sec, ind))
+        if daily is None:
+            try:
+                daily = demo_frames("X", "Crypto", "Swing")["1D"] if demo else daily_chain(sym)
+            except Exception:
+                daily = None
         v = fundamental_view(sym_, df, hist, nb, daily)
         v["hist_src"] = src if hist is not None else f"not available ({src})"
         v["nb"] = nb
+        v["outlook"], v["yr_ret"], v["monthly"] = fundamental_outlook(v, daily), year_returns(daily), monthly_closes(daily)
         return v
-    return fundamental_alt(market, sym, demo)
+    v = fundamental_alt(market, sym, demo)
+    v["outlook"], v["yr_ret"], v["monthly"] = fundamental_outlook(v, daily), year_returns(daily), monthly_closes(daily)
+    return v
 
 
 def fundamental_alt(market, sym, demo=False):
@@ -2712,6 +2811,42 @@ def best_opportunity(sym, market, results, mode="Auto", demo=False):
     return best
 
 
+
+def attach_forecast(o):
+    """Run the statistical forecast on the SAME timeframe/horizon/plan as the trade idea and make the two agree (or say that they do not)."""
+    p, side = o.get("plan"), o.get("side")
+    if not p or not side or o.get("fc_done"):
+        return o
+    o["fc_done"] = True
+    try:
+        market, tf = o["market"], o["tf"]
+        scaled = tf == "1D" and o["hold_min"] <= SESSION_MIN[market]
+        fc = forecast_candles(o["pri"]["d"], tf, o["hold_min"], market, sim_step=sim_step_for(o["hold_min"]) if scaled else None, score=o["final"],
+                              plan=dict(entry=p["entry"], sl=p["sl"], t1=p["t1"], t2=p["t2"], side=side, tm=p["tm"]))
+    except Exception as e:
+        _err(f"forecast: {str(e)[:60]}")
+        return o
+    if not fc or not fc.get("plan_prob"):
+        return o
+    pp = fc["plan_prob"]
+    o["fc"] = fc
+    hist_pw = o["bt"]["pw"] if o.get("bt") else pp["p_t1"]
+    o["sim"] = dict(pu=fc["pu"], p_t1=pp["p_t1"], p_t2=pp["p_t2"], p_sl=pp["p_sl"], exp=pp["exp"], blend=0.5 * hist_pw + 0.5 * pp["p_t1"], skill=fc["skill"])
+    sig_up = fc["pu"] >= 50 if side > 0 else fc["pu"] <= 50
+    if pp["exp"] <= 0:
+        o["rank"] *= 0.8
+        o["warn"].append(f"Technical signal and statistical forecast DISAGREE: the simulation gives only {pp['p_t1'] * 100:.0f}% to reach Target 1 before the stop "
+                         f"(break-even is about {100 / (1 + p['tm']):.0f}%). Treat this as low conviction.")
+        o["agree"] = "disagree"
+    elif pp["exp"] > 0.10 and sig_up:
+        o["rank"] = min(100.0, o["rank"] + 3)
+        o["agree"] = "agree"
+    else:
+        o["agree"] = "mixed"
+    o["grade"] = grade_of(o["rank"])
+    return o
+
+
 def _fetch_style(mode):
     return "Swing" if mode == "Swing" else "Intraday"
 
@@ -2769,6 +2904,7 @@ def analyse_symbol(market, sym, mode="Auto", name=None, news=True, demo=False):
     if news:
         nb = demo_news_bundle() if demo else get_news_bundle(market, shown, name)
         apply_news(opp, nb)
+    attach_forecast(opp)
     opp["live"] = QUOTES.get(shown) if market == "PSX" else None
     out.update(sym=shown, results=results, why=why, opp=opp, nw=nb, fallback=opp.get("fallback", False), errs=list(DATA_ERR))
     return out
@@ -2843,6 +2979,10 @@ def scan_best(market, mode="Auto", top=10, demo=False, custom=None, all_psx=Fals
                     pass
     ok = lambda o: o["valid"] and (o["side"] > 0 or market not in LONG_ONLY)
     ranked = sorted([o for o in opps if ok(o)], key=lambda o: -o["rank"])
+    for o in ranked[:max(top * 2, 12)]:                              # same simulation as the Prediction tab, so signal and forecast agree
+        attach_forecast(o)
+    ranked = [o for o in ranked if o["valid"]]
+    ranked.sort(key=lambda o: -o["rank"])
     if want_news:
         lead = ranked[:max(top, 8)]
         with _TPE(max_workers=3) as ex:
