@@ -2489,7 +2489,7 @@ def fundamental_view(sym, df, hist=None, nb=None, daily=None):
     row = df.loc[sym] if df is not None and sym in df.index else None
     gaps, V = [], None
     G = Q = C = None
-    pe_med = eg_med = None
+    pe_med = eg_med = univ_g = None
     metrics, sector, industry, name = {}, "Unknown", "", sym
     hs = hist_stats(hist, daily)
     if row is not None:
@@ -2497,6 +2497,8 @@ def fundamental_view(sym, df, hist=None, nb=None, daily=None):
         sector, industry, name = g("sector") or "Unknown", g("industry") or "", g("name") or sym
         peers = df[df["sector"] == sector] if sector != "Unknown" else df
         fin = bool(re.search(r"financ|bank|insur", str(sector), re.I))
+        if "eps_g" in df and df["eps_g"].notna().sum() > 10:
+            univ_g = float(df["eps_g"].median())
         if "pe" in peers and (peers["pe"] > 0).any():
             pe_med = float(peers["pe"][peers["pe"] > 0].median())
         if "eps_g" in peers and peers["eps_g"].notna().any():
@@ -2581,7 +2583,7 @@ def fundamental_view(sym, df, hist=None, nb=None, daily=None):
     s3 = _avg([(C, .5), (G, .3), (V, .2)])
     s12 = _avg([(V, .35), (G, .35), (Q, .15), (C, .15)])
     sL = _avg([(Q, .4), (G, .3), (V, .3)])
-    return dict(sym=sym, name=name, sector=sector, industry=industry, V=V, G=G, Q=Q, C=C, s3=s3, s12=s12, sL=sL, pe_med=pe_med, eps_g_med=eg_med,
+    return dict(sym=sym, name=name, sector=sector, industry=industry, V=V, G=G, Q=Q, C=C, s3=s3, s12=s12, sL=sL, pe_med=pe_med, eps_g_med=eg_med, univ_g=univ_g,
                 st3=stance(s3), st12=stance(s12), stL=stance(sL), why=why, metrics=metrics, hist=hs, hist_src=None, policy=pol[:6], gaps=gaps,
                 why_h={"3 months": why["catalyst"] + why["growth"][:2], "6 to 12 months": why["valuation"] + why["growth"], "2 to 5 years": why["quality"] + why["growth"][2:] + why["valuation"][:1]})
 
@@ -2604,11 +2606,72 @@ def monthly_closes(daily, years=5):
     return c.groupby([c.index.year, c.index.month]).last().values.astype(float)
 
 
-def fundamental_outlook(v, daily=None):
-    """Scenario price outlook from fundamentals for ~3 months, 1 year, 2 years, 5 years.
-    Median drift = earnings growth x partial re-rating of P/E toward its sector median + dividends (shrunk, because fundamentals predict weakly),
-    plus a small news/catalyst tilt for the nearest horizon. Spread = the stock's own volatility. Nominal PKR terms."""
+CAT_POS = re.compile(r"\b(new plant|plant|expansion|expand\w*|capacity|commission\w*|new project|project|contract|agreement|approved?|award\w*|upgrade\w*|"
+                     r"invest\w*|acqui\w*|merger|privati[sz]\w*|export order|discover\w*|production|launch\w*|refinery|deemed duty|incentive|subsid\w*)\b", re.I)
+CAT_NEG = re.compile(r"\b(duty|tax\w*|levy|ban|penalt\w*|fine[sd]?|probe|shutdown|closure|strike|default|dues|circular debt|windfall|price cut|margin cut|"
+                     r"suspend\w*|delay\w*|loss(?:es)?|cap|curb\w*|phase.?out)\b", re.I)
+CAT_END = re.compile(r"\b(end|ends|ended|ending|abolish\w*|remov\w*|withdraw\w*|scrap\w*|exempt\w*|waive\w*|expire\w*|lifted|relief)\b", re.I)
+CAT_BIG = re.compile(r"\b(plant|expansion|expand\w*|capacity|commission\w*|upgrade\w*|acqui\w*|merger)\b", re.I)
+
+
+def catalyst_queries(sym, name, sector, industry):
+    nm = f'"{name}"' if name and name != sym else f'"{sym}" PSX'
+    kw = sector_query(sector, industry).split(" (policy OR")[0].replace("Pakistan ", "")
+    return [f"{nm} (plant OR expansion OR capacity OR project OR contract OR agreement OR upgrade OR dividend) when:365d",
+            f"{nm} (2026 OR 2027 OR 2028 OR 2029 OR 2030) when:365d",
+            f"Pakistan {kw} (policy OR duty OR agreement OR plan) (2026 OR 2027 OR 2028 OR 2029 OR 2030) when:365d"]
+
+
+def find_catalysts(items, max_events=8):
+    """Turn headlines into dated events: year mentioned in the headline + positive/negative keywords -> estimated EPS impact (rough, editable)."""
+    now_y = pd.Timestamp.now().year
+    out, seen = [], set()
+    for it in items:
+        t = it["title"]
+        yrs = [int(y) for y in re.findall(r"\b(20[2-3]\d)\b", t) if int(y) >= now_y]
+        pos, neg = bool(CAT_POS.search(t)), bool(CAT_NEG.search(t))
+        if not (pos or neg) or (not yrs and it["age"] > 45):
+            continue
+        sc = head_score(t)
+        pol = 1 if (sc > 0 or (pos and not neg)) else -1 if (sc < 0 or (neg and not pos)) else 0
+        if neg and CAT_END.search(t):                              # a duty / ban / levy that ENDS is good news
+            pol = 1
+        if pol == 0:
+            continue
+        size = 10.0 if CAT_BIG.search(t) else 5.0
+        key = (t[:50].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(Include=True, Event=t[:110], Year=(min(yrs) if yrs else now_y), Impact=pol * size, Source=it["src"]))
+    return out[:max_events]
+
+
+def _years_path(eps, g0, ginf, events, now_y):
+    path = [eps]
+    for t in range(1, 6):
+        path.append(path[-1] * (1 + (ginf + (g0 - ginf) * 0.6 ** (t - 1)) / 100.0))
+    adj, applied = [eps], [[]]
+    for t in range(1, 6):
+        f, ap = 1.0, []
+        for e in events:
+            dy = (now_y + t) - e["year"]
+            if dy >= 1:
+                f *= 1 + e["impact"] / 100.0; ap.append(f"{e['impact']:+.0f}% ({e['year']})")
+            elif dy == 0:
+                f *= 1 + 0.5 * e["impact"] / 100.0; ap.append(f"{0.5 * e['impact']:+.0f}% phase-in ({e['year']})")
+        adj.append(path[t] * f); applied.append(ap)
+    return adj, applied
+
+
+def fundamental_outlook(v, daily=None, events=None):
+    """Scenario outlook for ~3 months, 1 year, 2 years, 5 years.
+    Earnings path = the company's OWN recent growth trend (recent years weighted most, blended with latest year-on-year and sector growth) fading
+    toward the market-wide growth rate, PLUS dated events (new plant, policy change, contracts) found in news or entered by you.
+    Price = earnings path x P/E drifting toward a sector-based target (higher growth earns a higher multiple) + dividends; shrunk because forecasts are noisy.
+    Spread = the stock's own volatility. Nominal terms."""
     from statistics import NormalDist
+    nd = NormalDist()
     m = v.get("metrics") or {}
     px = m.get("close")
     if (px is None or pd.isna(px)) and daily is not None and len(daily):
@@ -2619,42 +2682,83 @@ def fundamental_outlook(v, daily=None):
     if daily is not None and len(daily) > 120:
         r = np.diff(np.log(daily.close.values[-500:].astype(float)))
         sig = float(np.clip(np.nanstd(r) * np.sqrt(245), 0.15, 0.70))
+    HZ = ((0.25, "3 months"), (1, "1 year"), (2, "2 years"), (5, "5 years"))
+    C = v.get("C")
+    if v.get("alt"):
+        rows = []
+        T, lab = HZ[0]
+        sc = v.get("s3")
+        mu = ((sc - 50) / 50 * 0.04) if sc is not None else 0.0
+        sdT = sig * np.sqrt(T)
+        rows.append(dict(label=lab, years=T, price=px * float(np.exp(mu)), ret=100 * (float(np.exp(mu)) - 1), chance=float(nd.cdf(mu / sdT)) * 100,
+                         bear=px * float(np.exp(mu - 1.2816 * sdT)), bull=px * float(np.exp(mu + 1.2816 * sdT)), conf="low"))
+        return dict(price=px, sigma=sig, rows=rows, basis="news and macro mood only", g0=None, path=None, events=[])
     pe, eps, dv = m.get("pe"), m.get("eps"), (m.get("div") if m.get("div") is not None and not pd.isna(m.get("div")) else 0.0)
-    pe_med = v.get("pe_med")
-    gi = []
+    pe_med, eg_med = v.get("pe_med"), v.get("eps_g_med")
+    comps = []
+    hs = v.get("hist")
+    if hs and hs.get("base") and hs["table"] is not None:
+        g = hs["table"][hs["base"] + "_g"].dropna().tail(4).clip(-60, 80).values
+        if len(g):
+            w = np.array([0.6 ** (len(g) - 1 - i) for i in range(len(g))])
+            comps.append((float(np.average(g, weights=w)), .45, "recent yearly profit trend"))
     eg = m.get("eps_g")
     if eg is not None and not pd.isna(eg):
-        gi.append((float(np.clip(eg, -40, 60)), .4))
-    cg = (v.get("hist") or {}).get("cagr")
-    if cg is not None:
-        gi.append((float(np.clip(cg, -20, 40)), .4))
-    sg = v.get("eps_g_med")
-    if sg is not None and not pd.isna(sg):
-        gi.append((float(np.clip(sg, -20, 40)), .2))
-    g_short = sum(g * w for g, w in gi) / sum(w for _, w in gi) if gi else None
-    earn_ok = pe is not None and not pd.isna(pe) and pe > 0 and g_short is not None
-    rows, nd = [], NormalDist()
-    spec = ((0.25, "3 months", 1.0, .15, .7), (1, "1 year", .8, .40, .6), (2, "2 years", .5, .60, .55), (5, "5 years", .25, .85, .5))
-    if v.get("alt"):
-        spec = spec[:1]
-    for T, lab, wg, k, shrink in spec:
-        if earn_ok:
-            g = (wg * g_short + (1 - wg) * 11.0) / 100.0
-            pe_f = float(np.clip(pe + k * (pe_med - pe) if pe_med and pe_med > 0 else pe, .5 * pe, 2 * pe))
-            mu = (T * np.log(1 + g) + np.log(pe_f / pe) + dv / 100.0 * T) * shrink
-            conf = "medium" if len(gi) >= 2 else "low"
-        else:
+        comps.append((float(np.clip(eg, -40, 60)), .35, "latest year-on-year EPS growth"))
+    if eg_med is not None and not pd.isna(eg_med):
+        comps.append((float(np.clip(eg_med, -20, 40)), .20, "sector growth"))
+    g0 = sum(g * w for g, w, _ in comps) / sum(w for _, w, _ in comps) if comps else None
+    ug = v.get("univ_g")
+    ginf = float(np.clip(ug, 2, 16)) if ug is not None and not pd.isna(ug) else 9.0
+    now_y = pd.Timestamp.now().year
+    evs = []
+    for e in (events or []):
+        try:
+            inc = e.get("Include", True)
+            inc = True if inc is None or (isinstance(inc, float) and pd.isna(inc)) else bool(inc)
+            if inc and int(e["Year"]) >= now_y and e["Impact"] not in (None, 0) and not pd.isna(e["Impact"]):
+                evs.append(dict(year=int(e["Year"]), impact=float(np.clip(e["Impact"], -60, 150)), text=str(e.get("Event", ""))))
+        except Exception:
+            continue
+    earn_ok = pe is not None and not pd.isna(pe) and pe > 0 and eps is not None and not pd.isna(eps) and eps > 0 and g0 is not None
+    rows, path_tbl = [], None
+    if earn_ok:
+        adj, applied = _years_path(float(eps), g0, ginf, evs, now_y)
+        tgt = float(np.clip(pe_med * np.clip(1 + 0.005 * (g0 - (eg_med if eg_med is not None and not pd.isna(eg_med) else g0)), .75, 1.4), .5 * pe, 2 * pe)) if pe_med and pe_med > 0 else float(pe)
+        pe_at = lambda T: pe + (tgt - pe) * (1 - 0.7 ** T)
+        eps_at = lambda T: float(eps * (adj[1] / eps) ** T) if T < 1 else float(adj[int(round(T))])
+        path_tbl = [dict(year=now_y + t, eps=adj[t], pe=pe_at(t), price=adj[t] * pe_at(t), events=", ".join(applied[t])) for t in range(0, 6)]
+        for T, lab in HZ:
+            shrink = 0.8 if T <= .25 else 0.65
+            mu = (np.log(eps_at(T) / eps) + np.log(pe_at(T) / pe) + dv / 100.0 * T) * shrink
+            if C is not None:
+                mu += (C - 50) / 50 * 0.04 * (1.0 if T <= .25 else .5 if T <= 1 else 0.0)
+            sdT = sig * np.sqrt(T) * (0.85 if T >= 5 else 1.0)
+            rows.append(dict(label=lab, years=T, price=px * float(np.exp(mu)), ret=100 * (float(np.exp(mu)) - 1), chance=float(nd.cdf(mu / sdT)) * 100,
+                             bear=px * float(np.exp(mu - 1.2816 * sdT)), bull=px * float(np.exp(mu + 1.2816 * sdT)),
+                             conf="medium" if len(comps) >= 2 else "low", eps_T=eps_at(T), pe_T=pe_at(T)))
+        basis = ("own recent earnings trend + dated events + P/E drift toward sector target + dividends" if evs else "own recent earnings trend + P/E drift toward sector target + dividends")
+    else:
+        for T, lab in HZ:
             sc = v.get("s3" if T <= .25 else "s12" if T <= 1 else "sL")
-            mu = (0.06 + ((sc - 50) / 50 * 0.10 if sc is not None else 0.0)) * T * (0.0 if v.get("alt") else 1.0) + ((sc - 50) / 50 * 0.04 if v.get("alt") and sc is not None else 0.0)
-            conf = "low"
-        C = v.get("C")
-        if C is not None and not v.get("alt"):
-            mu += (C - 50) / 50 * 0.04 * (1.0 if T <= .25 else .5 if T <= 1 else 0.0)
-        sdT = sig * np.sqrt(T) * (0.85 if T >= 5 else 1.0)
-        rows.append(dict(label=lab, years=T, price=px * float(np.exp(mu)), ret=100 * (float(np.exp(mu)) - 1), chance=float(nd.cdf(mu / sdT)) * 100,
-                         bear=px * float(np.exp(mu - 1.2816 * sdT)), bull=px * float(np.exp(mu + 1.2816 * sdT)), conf=conf))
-    basis = ("earnings growth, P/E re-rating toward the sector median, dividends" if earn_ok else "fundamental score only (earnings data missing)")
-    return dict(price=px, sigma=sig, rows=rows, basis=basis, g_short=g_short, pe_med=pe_med)
+            mu = (ginf / 100 * 0.5 + ((sc - 50) / 50 * 0.08 if sc is not None else 0.0)) * T
+            for e in evs:
+                if now_y + T >= e["year"] + 1:
+                    mu += np.log(1 + e["impact"] / 100) * 0.5
+            if C is not None:
+                mu += (C - 50) / 50 * 0.04 * (1.0 if T <= .25 else .5 if T <= 1 else 0.0)
+            sdT = sig * np.sqrt(T) * (0.85 if T >= 5 else 1.0)
+            rows.append(dict(label=lab, years=T, price=px * float(np.exp(mu)), ret=100 * (float(np.exp(mu)) - 1), chance=float(nd.cdf(mu / sdT)) * 100,
+                             bear=px * float(np.exp(mu - 1.2816 * sdT)), bull=px * float(np.exp(mu + 1.2816 * sdT)), conf="low"))
+        basis = "fundamental score only (earnings or P/E data missing: low confidence)"
+    return dict(price=px, sigma=sig, rows=rows, basis=basis, g0=g0, ginf=ginf, g_parts=comps, path=path_tbl, events=evs)
+
+
+def _safe_rss(q):
+    try:
+        return _rss_cached(q, 15)
+    except Exception:
+        return []
 
 
 def fund_snapshot(market, sym, name=None, demo=False, daily=None):
@@ -2680,7 +2784,19 @@ def fund_snapshot(market, sym, name=None, demo=False, daily=None):
         v = fundamental_view(sym_, df, hist, nb, daily)
         v["hist_src"] = src if hist is not None else f"not available ({src})"
         v["nb"] = nb
-        v["outlook"], v["yr_ret"], v["monthly"] = fundamental_outlook(v, daily), year_returns(daily), monthly_closes(daily)
+        evs = []
+        try:
+            if demo:
+                evs = [dict(Include=True, Event="Demo: new plant to be commissioned in 2028", Year=pd.Timestamp.now().year + 2, Impact=10.0, Source="Demo Wire")]
+            else:
+                qs = catalyst_queries(sym, name or (df.loc[sym_, "name"] if sym_ in df.index and "name" in df else None), sec, ind)
+                with _TPE(max_workers=3) as ex:
+                    items = [i for lst in ex.map(lambda q: _safe_rss(q), qs) for i in lst]
+                evs = find_catalysts(items)
+        except Exception as e:
+            _err(f"catalysts: {str(e)[:60]}")
+        v["events"], v["_daily"] = evs, daily
+        v["outlook"], v["yr_ret"], v["monthly"] = fundamental_outlook(v, daily, evs), year_returns(daily), monthly_closes(daily)
         return v
     v = fundamental_alt(market, sym, demo)
     v["outlook"], v["yr_ret"], v["monthly"] = fundamental_outlook(v, daily), year_returns(daily), monthly_closes(daily)
