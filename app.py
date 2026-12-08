@@ -1,6 +1,6 @@
 """
-Smart Scanner: Pakistan Stock Exchange + Crypto + Forex.  Technical analysis picks its own best holding time; fundamental analysis covers
-stocks (valuation, growth, quality, sector policy news) with reasons.   Run locally:  streamlit run app.py
+Smart Scanner: Pakistan Stock Exchange + Crypto + Forex.  Technical analysis picks its own best holding time; fundamentals give scenario prices
+with dated events and news.   Run locally:  streamlit run app.py
 """
 import html as _h
 
@@ -13,16 +13,34 @@ import streamlit as st
 
 import psx_scanner as ps
 
-st.set_page_config(page_title="Smart Scanner", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Smart Scanner", page_icon="📈", layout="wide", initial_sidebar_state="expanded")
 
 CSS = """
 <style>
-.block-container {padding-top: 1.2rem;}
-.hdr {background: linear-gradient(120deg, rgba(99,102,241,.35), rgba(16,185,129,.25)); border: 1px solid rgba(255,255,255,.10);
-      border-radius: 16px; padding: 16px 22px; margin-bottom: 14px;}
-.hdr h1 {margin: 0; font-size: 1.7rem;} .hdr p {margin: 4px 0 0 0; opacity: .75; font-size: .9rem;}
+.block-container {padding-top: 1.1rem; padding-bottom: 3rem; max-width: 1250px;}
+[data-testid="stSidebar"] {border-right: 1px solid rgba(128,128,128,.25);}
+.brand {display:flex; align-items:center; gap:10px; margin: 2px 0 14px 0;}
+.brand .logo {font-size: 1.9rem; background: linear-gradient(135deg,#6366f1,#10b981); border-radius: 12px; padding: 4px 9px;}
+.brand .t {font-weight: 800; font-size: 1.1rem; line-height: 1.1;} .brand .s {font-size: .72rem; opacity: .65;}
+.hdr {background: linear-gradient(120deg, rgba(99,102,241,.40), rgba(16,185,129,.28)); border: 1px solid rgba(255,255,255,.12);
+      border-radius: 18px; padding: 18px 24px; margin-bottom: 16px; box-sizing: border-box; max-width: 100%;}
+.hdr h1 {margin: 0; font-size: 1.65rem; line-height: 1.2;} .hdr p {margin: 6px 0 0 0; opacity: .78; font-size: .9rem; line-height: 1.45;}
+.hero0 {background: radial-gradient(circle at 15% 20%, rgba(99,102,241,.45), transparent 55%), radial-gradient(circle at 85% 80%, rgba(16,185,129,.35), transparent 55%),
+        rgba(128,128,128,.10); border: 1px solid rgba(128,128,128,.28); border-radius: 22px; padding: 34px 32px 28px 32px; margin-bottom: 18px;}
+.hero0 h1 {font-size: 2.3rem; margin: 0 0 8px 0; line-height: 1.15; font-weight: 800;}
+.hero0 p {font-size: 1.02rem; opacity: .85; margin: 0 0 14px 0; max-width: 760px; line-height: 1.5;}
+.pill {display:inline-block; padding: 5px 14px; border-radius: 999px; font-size: .8rem; font-weight: 600; margin: 3px 6px 3px 0;
+       background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.18);}
+.sec {font-size: 1.15rem; font-weight: 800; margin: 20px 0 8px 0;}
 .card {background: rgba(128,128,128,.10); border: 1px solid rgba(128,128,128,.22); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px;}
-.hero {background: linear-gradient(135deg, rgba(99,102,241,.18), rgba(128,128,128,.08)); border: 1px solid rgba(128,128,128,.30);
+.card:hover {border-color: rgba(99,102,241,.55);}
+.mcard {background: rgba(128,128,128,.10); border: 1px solid rgba(128,128,128,.25); border-radius: 18px; padding: 18px 18px 12px 18px; min-height: 150px;}
+.mcard.sel {border-color: #6366f1; box-shadow: 0 0 0 2px rgba(99,102,241,.35);}
+.mcard .em {font-size: 2rem;} .mcard .nm {font-size: 1.1rem; font-weight: 800; margin-top: 2px;} .mcard .ds {font-size: .82rem; opacity: .75; margin: 4px 0 8px 0;}
+.dot {display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px;} .dot.on {background:#22c55e; box-shadow:0 0 8px #22c55e;} .dot.off {background:#ef4444;}
+.fcard {background: linear-gradient(160deg, rgba(99,102,241,.14), rgba(128,128,128,.07)); border: 1px solid rgba(128,128,128,.25); border-radius: 16px; padding: 16px; min-height: 120px;}
+.fcard .nm {font-weight: 800; font-size: 1rem;} .fcard .ds {font-size: .82rem; opacity: .75; margin-top: 4px;}
+.hero {background: linear-gradient(135deg, rgba(99,102,241,.20), rgba(128,128,128,.08)); border: 1px solid rgba(128,128,128,.30);
        border-radius: 18px; padding: 18px 20px; margin-bottom: 12px;}
 .hero .sym {font-size: 1.9rem; font-weight: 800; line-height: 1.1;} .hero .px {font-size: 1.1rem; opacity: .85; margin-top: 2px;}
 .hero .score {font-size: 2.4rem; font-weight: 800; text-align: right; line-height: 1;} .hero .sub {font-size: .8rem; opacity: .7; text-align: right;}
@@ -37,30 +55,79 @@ CSS = """
 .chip {display: inline-block; padding: 2px 9px; border-radius: 8px; font-size: .78rem; margin: 2px 4px 2px 0; background: rgba(128,128,128,.14); border: 1px solid rgba(128,128,128,.25);}
 .ok {border-color: #16a34a;} .bad {border-color: #dc2626; opacity: .85;}
 .fh {font-size: .8rem; opacity: .75;} .fs {font-size: 1.6rem; font-weight: 800;}
+div.stButton > button {border-radius: 11px; font-weight: 600;}
+div.stButton > button[kind="primary"] {background: linear-gradient(90deg,#6366f1,#10b981); border: 0; color: #fff; font-weight: 700; padding: .5rem 1.5rem;}
+div.stButton > button[kind="primary"]:hover {filter: brightness(1.12);}
+.stTabs [data-baseweb="tab-list"] {gap: 4px;} .stTabs [data-baseweb="tab"] {border-radius: 10px 10px 0 0; padding: 8px 14px;}
+.stTextInput input, .stNumberInput input {border-radius: 10px;}
+@media (max-width: 700px) {.hero0 h1 {font-size: 1.6rem;} .hero0 {padding: 22px 18px;}}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
-st.markdown('<div class="hdr"><h1>📈 Smart Scanner: PSX, Crypto &amp; Forex</h1>'
-            '<p>The analysis chooses the best holding time itself (30 minutes to 10 days) and adds fundamentals, news and policy risk. '
-            'Educational tool, not financial advice. Always use a stop loss.</p></div>', unsafe_allow_html=True)
 
 MK = {"Pakistan Stock Exchange (PSX)": "PSX", "Crypto": "Crypto", "Forex": "Forex"}
+MK_INFO = {"PSX": ("🇵🇰", "Pakistan Stock Exchange", "600+ stocks. Intraday to 10-day trades, fundamentals, sector outlook and policy news."),
+           "Crypto": ("🪙", "Crypto", "Top 23 coins, 24/7. Long and short ideas, real 5-minute history, news and regulation risk."),
+           "Forex": ("💱", "Forex and gold", "Majors, crosses, gold, silver and oil. Long and short ideas, central-bank and macro news.")}
 MODES = {"Auto: best holding time (recommended)": "Auto", "Intraday only (same day)": "Intraday", "Swing only (days)": "Swing"}
+PAGES = ["🏠 Home", "🔍 Analyse one symbol", "🏆 Best opportunities (ranked)", "🏛 Fundamentals and sectors"]
 GROUPS = {"asset": "This asset", "sector": "Sector / related", "market": "Whole market", "macro": "Economy and central banks", "world": "World events"}
 SIGCOL = {"BUY": "color:#22c55e;font-weight:700", "SELL (short)": "color:#ef4444;font-weight:700", "EXIT / AVOID": "color:#ef4444;font-weight:700", "NO TRADE": "color:#eab308"}
 STANCE_CLS = {"Positive": "pos", "Slightly positive": "pos", "Neutral": "neu", "Weak": "neg", "Avoid": "neg", "No data": "na"}
+SYMS = {"PSX": ["OGDC", "PPL", "HUBC", "LUCK", "MEBL", "ENGRO"], "Crypto": ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB"], "Forex": ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "USDCAD", "AUDUSD"]}
 
-c1, c2 = st.columns(2)
-market = MK[c1.selectbox("Market", list(MK))]
-mode = MODES[c2.selectbox("Trading style", list(MODES))]
-page = st.sidebar.radio("Page", ["🔍 Analyse one symbol", "🏆 Best opportunities (ranked)", "🏛 Fundamentals and sectors"])
+for k_, d_ in (("_market", list(MK)[0]), ("_mode", list(MODES)[0]), ("page", PAGES[0])):
+    st.session_state.setdefault(k_, d_)
+
+
+def market_status(m):
+    now = pd.Timestamp.now(tz="Asia/Karachi")
+    wd, mins = now.weekday(), now.hour * 60 + now.minute
+    if m == "PSX":
+        on = wd < 5 and 9 * 60 + 15 <= mins <= 15 * 60 + 30
+        return on, "Open now" if on else "Closed", "Mon-Fri 09:15-15:30 PKT"
+    if m == "Crypto":
+        return True, "Open 24/7", "never closes"
+    u = now.tz_convert("UTC")
+    on = not ((u.weekday() == 4 and u.hour >= 22) or u.weekday() == 5 or (u.weekday() == 6 and u.hour < 22))
+    return on, "Open now" if on else "Closed (weekend)", "Sun 22:00 - Fri 22:00 UTC"
+
+
+def go(page=None, market_label=None, symbol=None, run=False):
+    """Button callback: jump to a page / market / symbol before the next run."""
+    if market_label:
+        st.session_state["_market"] = market_label
+    if page:
+        st.session_state["page"] = page
+    if symbol:
+        st.session_state[f"sym_{MK[st.session_state['_market']]}"] = symbol
+        st.session_state[f"fsym_{MK[st.session_state['_market']]}"] = symbol
+    if run:
+        st.session_state["autorun"] = True
+
+
+st.sidebar.markdown('<div class="brand"><div class="logo">📈</div><div><div class="t">Smart Scanner</div><div class="s">PSX · Crypto · Forex</div></div></div>', unsafe_allow_html=True)
+page = st.sidebar.radio("Navigate", PAGES, key="page", label_visibility="collapsed")
+st.sidebar.markdown("---")
 use_news = st.sidebar.checkbox("Include news and events", value=True)
-amount = st.sidebar.number_input(f"Example amount ({ps.CURRENCY[market]}), only to show profit/loss numbers", min_value=0, value=100000, step=10000)
 demo = st.sidebar.checkbox("Demo data (FAKE prices, test only)", value=False)
-st.sidebar.caption("No holding time to choose: the analysis tests 30 min, 1 h, 2 h, 4 h, 2, 5 and 10 days and shows the best one. "
-                   "The plan does not depend on your capital.")
-SIG = (market, mode, demo)
+
+if page != PAGES[0]:
+    st.markdown('<div class="hdr"><h1>📈 Smart Scanner</h1><p>The analysis chooses the best holding time itself (30 minutes to 10 days) and adds forecast checks, fundamentals, '
+                'dated events and news. Educational tool, not financial advice. Always use a stop loss.</p></div>', unsafe_allow_html=True)
+    c1, c2, c3 = st.columns([1.1, 1.1, 1])
+    market_lbl = c1.selectbox("Market", list(MK), index=list(MK).index(st.session_state["_market"]))
+    mode_lbl = c2.selectbox("Trading style", list(MODES), index=list(MODES).index(st.session_state["_mode"]))
+    st.session_state["_market"], st.session_state["_mode"] = market_lbl, mode_lbl
+    _on, _txt, _sub = market_status(MK[market_lbl])
+    c3.markdown(f'<div class="card" style="margin-top:1.7rem;padding:9px 14px"><span class="dot {"on" if _on else "off"}"></span><b>{_txt}</b>'
+                f'<br><span class="fh">{_sub}</span></div>', unsafe_allow_html=True)
+market_lbl, mode_lbl = st.session_state["_market"], st.session_state["_mode"]
+market, mode = MK[market_lbl], MODES[mode_lbl]
 cur = ps.CURRENCY[market]
+amount = st.sidebar.number_input(f"Example amount ({cur}), only for profit/loss numbers", min_value=0, value=100000, step=10000)
+st.sidebar.caption("No holding time to choose: the analysis tests 30 min, 1 h, 2 h, 4 h, 2, 5 and 10 days and shows the best one. The plan does not depend on your capital.")
+SIG = (market, mode, demo)
 if demo:
     st.error("⚠ DEMO MODE IS ON: all prices below are FAKE, randomly generated. Untick \"Demo data\" in the sidebar for real prices.")
 
@@ -345,8 +412,20 @@ def render_fund(v, key="f"):
         return
     if v.get("alt"):
         st.info("Crypto and forex have no company accounts, so this view is built only from news, central-bank tone and macro mood (limited, treat it as context).")
-    # ---- 1) what could the price do?
+    # ---- 0) dated events (new plant, policy change...) that you can edit
     ol = v.get("outlook")
+    if v.get("events") is not None and not v.get("alt") and ol and (ol.get("path") is not None or v.get("metrics")):
+        with st.expander("🏗 Company events and policy timeline: new plant, contracts, duty changes (edit or add your own)", expanded=bool(v["events"])):
+            st.caption("Events below were found in recent company and sector headlines; the impact is a rough guess. Edit the year or the EPS impact %, untick to ignore, "
+                       "or add rows. Examples: new plant starting in 2028 = +20; a duty that ends in 2029 = +10; a new tax from 2027 = -8. The projections update immediately.")
+            base = pd.DataFrame(v["events"]) if v["events"] else pd.DataFrame({"Include": [True], "Event": [""], "Year": [pd.Timestamp.now().year + 2], "Impact": [0.0], "Source": ["you"]})
+            ed = st.data_editor(base, num_rows="dynamic", hide_index=True, key=f"ev_{key}_{v.get('sym')}",
+                                column_config={"Include": st.column_config.CheckboxColumn("Use", default=True),
+                                               "Year": st.column_config.NumberColumn("Year", format="%d", min_value=2026, max_value=2040),
+                                               "Impact": st.column_config.NumberColumn("EPS impact %", help="Estimated change in yearly earnings once the event is in effect"),
+                                               "Source": st.column_config.TextColumn("Source")})
+        ol = ps.fundamental_outlook(v, v.get("_daily"), ed.to_dict("records"))
+    # ---- 1) what could the price do?
     if ol:
         st.markdown("#### 🎯 Expected price from fundamentals")
         cols = st.columns(len(ol["rows"]))
@@ -360,7 +439,16 @@ def render_fund(v, key="f"):
         st.dataframe(pd.DataFrame([{"Horizon": r["label"], "Most likely price": round(r["price"], 2), "Change": f"{r['ret']:+.1f}%", "Chance price is higher": f"{r['chance']:.0f}%",
                                     "Bear case (10%)": round(r["bear"], 2), "Bull case (90%)": round(r["bull"], 2), "Confidence": r["conf"]} for r in ol["rows"]]), hide_index=True)
         st.caption(f"Built from: {ol['basis']}; spread from this stock's own volatility ({ol['sigma'] * 100:.0f}% a year). Values are nominal and deliberately cautious "
-                   "(fundamentals predict weakly, so the estimate is shrunk toward zero). These are scenarios, not promises.")
+                   "(forecasts are noisy, so the estimate is shrunk toward zero). These are scenarios, not promises.")
+        if ol.get("path"):
+            with st.expander("📅 Year-by-year projection (earnings x P/E)", expanded=True):
+                pth = pd.DataFrame(ol["path"])
+                st.dataframe(pd.DataFrame({"Year": pth["year"], "EPS": pth["eps"].round(2), "P/E assumed": pth["pe"].round(1), "Implied price": pth["price"].round(2),
+                                           "Events in effect": pth["events"]}), hide_index=True)
+                fig = mini_bar("Projected EPS by year", pth["year"].tolist(), pth["eps"].tolist(), ["#6366f1" if not e else "#22c55e" for e in pth["events"]], fmt="{:.1f}")
+                st.pyplot(fig); plt.close(fig)
+                parts = ", ".join(f"{lab} {g:+.0f}%" for g, w, lab in (ol.get("g_parts") or []))
+                st.caption(f"Starting growth {ol['g0']:+.1f}% a year ({parts}) fading toward the market-wide growth of {ol['ginf']:.0f}%. Green bars = years where a listed event is in effect.")
     # ---- 2) scores + stance
     cols = st.columns(3)
     for col, (lab, k) in zip(cols, (("Next ~3 months", "3"), ("6 to 12 months", "12"), ("2 to 5 years", "L"))):
@@ -442,6 +530,45 @@ def render_fund(v, key="f"):
         st.caption("Missing data (scores use what is available): " + ", ".join(v["gaps"]))
     st.caption("Fundamental scores compare the stock with its sector peers and its own history. Scenarios describe business conditions and news, not a price promise. "
                "Not financial advice.")
+
+
+
+def render_home():
+    sel = st.session_state["_market"]
+    st.markdown('<div class="hero0"><h1>Find the best trade.<br>Know why.</h1>'
+                '<p>One app for the Pakistan Stock Exchange, crypto and forex. It tests seven holding times for every symbol, checks the signal against a calibrated '
+                'forecast, adds fundamentals, dated company events, news and policy risk, and ranks everything best first.</p>'
+                '<span class="pill">⏱ 30 min to 10 days, chosen for you</span><span class="pill">🧪 forecast proof test</span>'
+                '<span class="pill">🏛 fundamentals with scenarios</span><span class="pill">📰 news and policy risk</span></div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec">1 · Pick a market</div>', unsafe_allow_html=True)
+    cols = st.columns(3)
+    for col, (lab, m) in zip(cols, MK.items()):
+        em, nm, ds = MK_INFO[m]
+        on, txt, sub = market_status(m)
+        col.markdown(f'<div class="mcard {"sel" if lab == sel else ""}"><div class="em">{em}</div><div class="nm">{nm}</div>'
+                     f'<div class="ds">{ds}</div><span class="dot {"on" if on else "off"}"></span><b>{txt}</b> <span class="fh">· {sub}</span></div>', unsafe_allow_html=True)
+        col.button(("✔ Selected" if lab == sel else f"Use {nm}"), key=f"mk_{m}", on_click=go, kwargs=dict(market_label=lab), use_container_width=True)
+    m = MK[st.session_state["_market"]]
+    st.markdown('<div class="sec">2 · What do you want to do?</div>', unsafe_allow_html=True)
+    f = st.columns(3)
+    feats = [("🔍 Analyse one symbol", "Full report: trade plan, best horizon, predicted candles, fundamentals, news.", PAGES[1]),
+             ("🏆 Best opportunities", "Scan the market and get a ranked list, each with its own holding time.", PAGES[2]),
+             ("🏛 Fundamentals and sectors", "Scenario prices, 5-year charts, policy news, which sectors to avoid.", PAGES[3])]
+    for col, (nm, ds, pg) in zip(f, feats):
+        col.markdown(f'<div class="fcard"><div class="nm">{nm}</div><div class="ds">{ds}</div></div>', unsafe_allow_html=True)
+        col.button("Open", key=f"pg_{pg}", on_click=go, kwargs=dict(page=pg), use_container_width=True, type="primary")
+    st.markdown(f'<div class="sec">3 · Quick start: {MK_INFO[m][1]}</div>', unsafe_allow_html=True)
+    q = st.columns(6)
+    for col, s_ in zip(q, SYMS[m]):
+        col.button(s_, key=f"q_{m}_{s_}", on_click=go, kwargs=dict(page=PAGES[1], symbol=s_, run=True), use_container_width=True)
+    st.markdown('<div class="sec">How it decides</div>', unsafe_allow_html=True)
+    h = st.columns(4)
+    for col, (t, d_) in zip(h, [("📐 Technical", "Candlesticks, chart patterns, indicators and support / resistance on every timeframe."),
+                                ("🔮 Forecast", "Volatility-based simulation, checked on the symbol's own past before you rely on it."),
+                                ("🏛 Fundamentals", "Earnings trend, valuation vs sector, dated events like new plants or policy changes."),
+                                ("📰 News and risk", "Company, sector, economy and world headlines; event risk flagged.")]):
+        col.markdown(f'<div class="card"><b>{t}</b><br><span class="fh">{d_}</span></div>', unsafe_allow_html=True)
+    st.caption("Educational tool, not financial advice. Markets can move against any analysis. Always use a stop loss.")
 
 
 # ------------------------------------------------------------------ single symbol
@@ -642,11 +769,13 @@ def page_fundamentals():
 
 
 # ------------------------------------------------------------------ pages
-if page.startswith("🔍"):
+if page.startswith("🏠"):
+    render_home()
+elif page.startswith("🔍"):
     ex = {"PSX": "OGDC, PPL, HUBC", "Crypto": "BTC, ETH, SOL", "Forex": "EURUSD, GBPUSD, USDJPY, XAUUSD (gold)"}[market]
     sym = st.text_input(f"Symbol (e.g. {ex})", value={"PSX": "OGDC", "Crypto": "BTC", "Forex": "EURUSD"}[market], key=f"sym_{market}").strip().upper()
     name = st.text_input("Company name for better news matching (optional)", value="").strip() if market == "PSX" else ""
-    if st.button("Analyse", type="primary"):
+    if st.button("Analyse", type="primary") or st.session_state.pop("autorun", False):
         with st.spinner("Downloading data, testing every holding time, reading fundamentals and news..."):
             try:
                 o = ps.analyse_symbol(market, sym, mode, name or None, use_news, demo)
